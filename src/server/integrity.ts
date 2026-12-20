@@ -8,11 +8,10 @@ import type {
   StagingRestoreVerificationResult,
 } from '../shared/types.ts';
 import {
-  computeCanonicalHash,
   computeSha256,
   normalizeVehicleRegNumber,
   resolveCertificateBrand,
-  timingSafeStringEqual,
+  verifyCertificateCanonicalHash,
 } from './crypto.ts';
 import { StagingMemoryStore, type RegistryStore } from './store.ts';
 
@@ -306,18 +305,18 @@ export async function runReadOnlyIntegrityAudit(
       });
     }
 
-    // 4. SHA-256 canonical integrity hash verification (against current version)
+    // 4. SHA-256 canonical integrity hash verification (supports both legacy v1 and new v2 hashes)
     if (cert.canonicalHash) {
-      const recomputed = computeCanonicalHash(cert);
-      if (!timingSafeStringEqual(recomputed, cert.canonicalHash)) {
+      const hashCheck = verifyCertificateCanonicalHash(cert);
+      if (!hashCheck.valid) {
         integrityMismatches++;
         discrepancies.push({
           severity: 'CRITICAL',
           code: 'SHA256_HASH_MISMATCH',
           certificateId: cert.id,
           certificateNumber: normalizedCertNo,
-          message: `SHA-256 canonical hash mismatch on ${normalizedCertNo} (v${cert.version}).`,
-          details: `Stored=${cert.canonicalHash.slice(0, 16)}..., Recomputed=${recomputed.slice(0, 16)}...`,
+          message: `SHA-256 canonical hash mismatch on ${normalizedCertNo} (v${cert.version}, hash v${hashCheck.hashVersion}).`,
+          details: `Stored=${cert.canonicalHash.slice(0, 16)}..., Recomputed=${hashCheck.recomputedHash.slice(0, 16)}...`,
         });
       }
     }

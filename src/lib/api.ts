@@ -224,17 +224,39 @@ export const api = {
     }
   },
 
-  // Public Verification (never throws on 404/503/network outage — returns structured verification result)
+  // Public Verification (never throws on 404/503/network outage — returns structured verification result;
+  // honors caller AbortSignal for race-free consecutive searches)
   async verifyPublicCertificate(
     certificateNumber: string,
-    token?: string
+    token?: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
   ): Promise<PublicVerificationResult> {
     const trimmed = certificateNumber.trim();
     const qs = new URLSearchParams({ certificateNumber: trimmed });
     if (token?.trim()) qs.set('token', token.trim());
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutMs = options?.timeoutMs ?? 15_000;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        clearTimeout(timer);
+        const abortErr = new Error('Verification request superseded by a newer search.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
     try {
       const res = await fetch(`/api/verify?${qs.toString()}`, {
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        signal: controller.signal,
       });
       const text = await res.text();
       if (text) {
@@ -268,7 +290,10 @@ export const api = {
         message:
           'VERIFICATION TEMPORARILY UNAVAILABLE — Unable to reach the authoritative certificate database. Please retry shortly.',
       };
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError' && !timedOut) {
+        throw err;
+      }
       return {
         found: false,
         verified: false,
@@ -277,9 +302,15 @@ export const api = {
         tokenMatch: null,
         certificateNumber: trimmed.toUpperCase(),
         checkedAt: new Date().toISOString(),
-        message:
-          'VERIFICATION TEMPORARILY UNAVAILABLE — Network or database connectivity error. Verification cannot be confirmed right now.',
+        message: timedOut
+          ? 'VERIFICATION TEMPORARILY UNAVAILABLE — The verification request timed out. Please retry shortly.'
+          : 'VERIFICATION TEMPORARILY UNAVAILABLE — Network or database connectivity error. Verification cannot be confirmed right now.',
       };
+    } finally {
+      clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
   },
 

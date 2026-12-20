@@ -116,6 +116,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
   const [candidateError, setCandidateError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [downloadingLastPdf, setDownloadingLastPdf] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [duplicateMatch, setDuplicateMatch] = useState<DuplicateRegistrationMatch | null>(null);
   const [checkingReg, setCheckingReg] = useState(false);
@@ -137,6 +138,8 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
   const idempotencyKeyRef = useRef<string>(createIdempotencyKey());
   const inFlightRef = useRef<boolean>(false);
   const lastBlobUrlRef = useRef<string | null>(null);
+  const candidateReqSeqRef = useRef<number>(0);
+  const regCheckSeqRef = useRef<number>(0);
 
   useEffect(() => {
     setScrapRouteAuthorized(initialScrapRouteAuthorized);
@@ -154,6 +157,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
 
   const loadCandidates = useCallback(
     async (issueDate?: string, brand: CertificateBrand = selectedBrand) => {
+      const reqId = ++candidateReqSeqRef.current;
       if (brand === 'scrap_route' && !scrapRouteAuthorized) {
         setCandidates(null);
         setCandidateError(null);
@@ -163,9 +167,11 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
       setCandidateError(null);
       try {
         const next = await api.getCandidateNumbers(issueDate, brand);
+        if (reqId !== candidateReqSeqRef.current) return;
         setCandidates(next);
         setSessionExpired(false);
       } catch (err) {
+        if (reqId !== candidateReqSeqRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
           setSessionExpired(true);
           setCandidateError('Session expired. Please sign in again.');
@@ -187,7 +193,9 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
           );
         }
       } finally {
-        setLoadingCandidates(false);
+        if (reqId === candidateReqSeqRef.current) {
+          setLoadingCandidates(false);
+        }
       }
     },
     [selectedBrand, scrapRouteAuthorized, onScrapRouteAuthChange]
@@ -313,14 +321,17 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
   }, [loadCandidates, selectedBrand]);
 
   const handleCheckVehicleRegistration = useCallback(async (rawReg: string) => {
+    const reqId = ++regCheckSeqRef.current;
     const trimmed = rawReg.trim();
     if (trimmed.length < 4) {
       setDuplicateMatch(null);
+      setCheckingReg(false);
       return;
     }
     setCheckingReg(true);
     try {
       const res = await api.checkVehicleRegistration(trimmed);
+      if (reqId !== regCheckSeqRef.current) return;
       if (res.duplicate && res.match) {
         setDuplicateMatch(res.match);
       } else {
@@ -330,7 +341,9 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
     } catch {
       // Server-side atomic transaction still enforces duplicate protection on submit
     } finally {
-      setCheckingReg(false);
+      if (reqId === regCheckSeqRef.current) {
+        setCheckingReg(false);
+      }
     }
   }, []);
 
@@ -718,11 +731,41 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
             )}
             <button
               type="button"
-              onClick={() => void downloadCertificatePdf(lastIssued.certificate, pdfBranding)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#059669] hover:bg-[#047857] text-white transition-colors cursor-pointer whitespace-nowrap"
+              disabled={downloadingLastPdf}
+              onClick={() => {
+                if (downloadingLastPdf || !lastIssued) return;
+                setDownloadingLastPdf(true);
+                setError(null);
+                void (async () => {
+                  try {
+                    const res = await api.getCertificateById(lastIssued.certificate.id);
+                    const fresh = res?.certificate;
+                    if (
+                      !fresh ||
+                      fresh.id !== lastIssued.certificate.id ||
+                      fresh.certificateNumber.trim().toUpperCase() !==
+                        lastIssued.certificate.certificateNumber.trim().toUpperCase()
+                    ) {
+                      throw new Error(
+                        'Authoritative record mismatch detected. PDF download was stopped to protect accuracy.'
+                      );
+                    }
+                    await downloadCertificatePdf(fresh, pdfBranding);
+                  } catch (err) {
+                    setError(
+                      err instanceof Error
+                        ? err.message
+                        : 'Unable to fetch the authoritative certificate record for PDF download. Please retry.'
+                    );
+                  } finally {
+                    setDownloadingLastPdf(false);
+                  }
+                })();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#059669] hover:bg-[#047857] text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
             >
               <Download className="w-3.5 h-3.5" />
-              Download PDF
+              {downloadingLastPdf ? 'Verifying...' : 'Download PDF'}
             </button>
             <button
               type="button"

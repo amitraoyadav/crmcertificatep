@@ -37,6 +37,7 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
   const [copied, setCopied] = useState(false);
   const [unhideChassisEngine, setUnhideChassisEngine] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   const [confirmedVerificationStatus, setConfirmedVerificationStatus] = useState<
     PdfVerificationStatus | undefined
   >(undefined);
@@ -77,6 +78,10 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
 
   useEffect(() => {
     if (!certificate) return;
+    // Clear previous certificate's QR/errors immediately so switching records never flashes stale data
+    setQrDataUrl('');
+    setPdfError(null);
+    setCopied(false);
     setUnhideChassisEngine(certificate.unhideChassisEngine === true);
     setConfirmedVerificationStatus(undefined);
     let active = true;
@@ -116,24 +121,36 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
   const handleDownloadAuthoritativePdf = async () => {
     if (downloadingPdf) return;
     setDownloadingPdf(true);
+    setPdfError(null);
     try {
-      let authoritativeRecord = certificate;
-      try {
-        const fresh = await api.getCertificateById(certificate.id);
-        if (fresh?.certificate && fresh.certificate.id === certificate.id) {
-          authoritativeRecord = fresh.certificate;
-        }
-      } catch {
-        // Fallback to verified in-memory record already fetched from Firestore
+      const fresh = await api.getCertificateById(certificate.id);
+      const authoritativeRecord = fresh?.certificate;
+      if (
+        !authoritativeRecord ||
+        authoritativeRecord.id !== certificate.id ||
+        authoritativeRecord.certificateNumber.trim().toUpperCase() !==
+          certificate.certificateNumber.trim().toUpperCase()
+      ) {
+        throw new Error(
+          'Authoritative database record mismatch detected. PDF generation was stopped to protect accuracy.'
+        );
       }
       await downloadCertificatePdf(authoritativeRecord, {
         ...pdfBranding,
         unhideChassisEngine,
         ...(getCertificateBrand(authoritativeRecord) === 'scrap_route' &&
-        confirmedVerificationStatus?.confirmed
+        confirmedVerificationStatus?.confirmed &&
+        authoritativeRecord.version === certificate.version &&
+        authoritativeRecord.canonicalHash === certificate.canonicalHash
           ? { verificationStatus: confirmedVerificationStatus }
           : {}),
       });
+    } catch (err) {
+      setPdfError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to confirm authoritative database record for PDF download. Please retry.'
+      );
     } finally {
       setDownloadingPdf(false);
     }
@@ -271,6 +288,15 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
             </button>
           </div>
         </div>
+
+        {pdfError && (
+          <div
+            role="alert"
+            className="px-4 sm:px-6 py-2.5 bg-red-50 border-b border-red-200 text-xs font-medium text-red-800"
+          >
+            {pdfError}
+          </div>
+        )}
 
         {/* Exact Official A4 Certificate Visual Preview */}
         <div

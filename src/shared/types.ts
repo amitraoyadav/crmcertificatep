@@ -44,6 +44,7 @@ export interface OriginalCertificateSnapshot {
   scrappingRegNumber: string;
   canonicalHash: string;
   qrToken: string;
+  hashVersion?: 1 | 2;
   data: CertificateCoreFields;
 }
 
@@ -164,6 +165,7 @@ export interface CertificateRecord {
 
   // Cryptographic & Integrity Fields
   qrToken: string;
+  hashVersion?: 1 | 2;
   canonicalHash: string;
 
   // Immutable PDF Storage Reference (anchored to certificate ID + version)
@@ -231,6 +233,8 @@ export interface PublicVerificationResult {
   unavailable?: boolean;
   integrityMatch: boolean;
   tokenMatch: boolean | null;
+  verificationMode?: 'qr_token' | 'manual_lookup';
+  hashVersion?: 1 | 2;
   status?: CertificateStatus;
   brand?: CertificateBrand;
   brandDisplayName?: string;

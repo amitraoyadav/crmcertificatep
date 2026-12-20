@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -163,9 +163,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Feedback
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const registryReqSeqRef = useRef(0);
 
   const loadRegistryAndStats = useCallback(
     async (opts?: { silent?: boolean }) => {
+      const reqId = ++registryReqSeqRef.current;
       if (!opts?.silent) {
         setLoadingRegistry(true);
       }
@@ -175,6 +177,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           api.getAdminStats(),
           api.getAdminCertificates({ search: searchQuery, status: statusFilter }),
         ]);
+        if (reqId !== registryReqSeqRef.current) return;
         setStats(statsRes);
         setCertificates(certsRes.certificates);
         setHasLoadedRegistry(true);
@@ -182,17 +185,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setLastSyncedAt(new Date().toISOString());
         setSyncError(null);
       } catch (err) {
+        if (reqId !== registryReqSeqRef.current) return;
         // NEVER wipe cached certificates or stats to zero on sync failure
         setSyncStatus('error');
         const detail = err instanceof ApiError ? ` (${err.message})` : '';
         setSyncError(`SYNC ERROR — EXISTING DATABASE RECORDS HAVE BEEN PRESERVED.${detail}`);
       } finally {
-        if (!opts?.silent) {
+        if (reqId === registryReqSeqRef.current && !opts?.silent) {
           setLoadingRegistry(false);
         }
       }
     },
     [searchQuery, statusFilter]
+  );
+
+  const handleDownloadAuthoritativePdf = useCallback(
+    async (cert: CertificateRecord) => {
+      try {
+        const res = await api.getCertificateById(cert.id);
+        const fresh = res?.certificate;
+        if (
+          !fresh ||
+          fresh.id !== cert.id ||
+          fresh.certificateNumber.trim().toUpperCase() !==
+            cert.certificateNumber.trim().toUpperCase()
+        ) {
+          throw new Error(
+            'Authoritative record mismatch detected. PDF generation stopped to prevent incorrect output.'
+          );
+        }
+        await downloadCertificatePdf(fresh, pdfBranding);
+      } catch (err) {
+        setBanner({
+          type: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Unable to fetch authoritative certificate record for PDF download. Please retry.',
+        });
+      }
+    },
+    [pdfBranding]
   );
 
   const loadIntegrityMonitor = useCallback(async () => {
@@ -865,14 +898,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={async () => {
-                              try {
-                                const res = await api.getCertificateById(cert.id);
-                                await downloadCertificatePdf(res.certificate, pdfBranding);
-                              } catch {
-                                await downloadCertificatePdf(cert, pdfBranding);
-                              }
-                            }}
+                            onClick={() => void handleDownloadAuthoritativePdf(cert)}
                             className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#132f57] text-xs font-semibold text-white cursor-pointer"
                           >
                             <Download className="w-3.5 h-3.5" />
@@ -1038,15 +1064,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={async () => {
-                                try {
-                                  const res = await api.getCertificateById(cert.id);
-                                  await downloadCertificatePdf(res.certificate, pdfBranding);
-                                } catch {
-                                  await downloadCertificatePdf(cert, pdfBranding);
-                                }
-                              }}
-                              title="Download Official PDF from Authoritative Firestore Record"
+                              onClick={() => void handleDownloadAuthoritativePdf(cert)}
+                              title="Download Official PDF from Authoritative Database Record"
                               className="p-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[#0B1F3A] cursor-pointer"
                             >
                               <Download className="w-3.5 h-3.5" />
@@ -2725,8 +2744,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {healthInfo.storageMode === 'firestore'
                         ? `Google Cloud Firestore (${healthInfo.storageLatencyMs}ms)`
                         : healthInfo.storageMode === 'firestore_unconfigured'
-                          ? 'Awaiting Vercel Firestore Env Vars'
-                          : 'Dev Staging Memory (Set FIREBASE_* on Vercel)'}
+                          ? 'Awaiting Production Firestore Env Vars'
+                          : 'Dev Staging Memory (Configure FIREBASE_* in production)'}
                     </dd>
                   </div>
                   <div className="flex justify-between py-2 border-b border-slate-100 gap-4">

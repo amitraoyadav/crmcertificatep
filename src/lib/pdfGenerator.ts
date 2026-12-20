@@ -39,10 +39,35 @@ export function buildVerificationUrl(
   return `${base}/verify?${qs.toString()}`;
 }
 
+/**
+ * Normalizes text for jsPDF standard PDF fonts (WinAnsiEncoding) so symbols like
+ * the rupee sign, smart quotes, dashes, or invisible characters never render as
+ * black boxes or broken glyphs while keeping business meaning intact.
+ */
+export function sanitizePdfText(value: unknown): string {
+  const normalized = String(value ?? '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/\u20B9/g, 'Rs. ')
+    .replace(/[\u2018\u2019\u201A\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u2033]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
+    .replace(/\u2713|\u2714/g, '')
+    .replace(/[^\x20-\x7E\u00A1-\u00FF\u2022]/g, '');
+  return normalized.replace(/\s+/g, ' ').trim();
+}
+
 export async function generateQrDataUrl(url: string): Promise<string> {
-  return QRCode.toDataURL(url, {
+  const safeUrl = String(url ?? '').trim();
+  if (!safeUrl || safeUrl.length > 2048) {
+    throw new Error('Cannot generate QR code: verification URL is empty or exceeds safe length.');
+  }
+  return QRCode.toDataURL(safeUrl, {
     errorCorrectionLevel: 'M',
-    margin: 1,
+    margin: 2,
     width: 360,
     color: {
       dark: '#000000',
@@ -180,7 +205,7 @@ function drawFittedSingleLine(
   minSize = 6.5,
   align: 'left' | 'center' | 'right' = 'left'
 ): void {
-  const safeText = String(text || '-').replace(/\s+/g, ' ').trim() || '-';
+  const safeText = sanitizePdfText(text || '-') || '-';
   let size = baseSize;
   doc.setFont(font, style);
   doc.setFontSize(size);
@@ -217,7 +242,7 @@ function drawFittedMultiLine(
   lineHeight: number,
   minSize = 6.5
 ): void {
-  const safeText = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const safeText = sanitizePdfText(text ?? '');
   if (!safeText) return;
   let size = baseSize;
   doc.setFont(font, style);
@@ -863,15 +888,25 @@ export function assertAuthoritativeCertificateRecord(cert: CertificateRecord): v
     ['vehicleRegNumber', cert.vehicleRegNumber],
     ['make', cert.make],
     ['model', cert.model],
+    ['chassisNumber', cert.chassisNumber],
+    ['engineNumber', cert.engineNumber],
     ['issueDate', cert.issueDate],
+    ['handoverDate', cert.handoverDate],
+    ['facilityRvsfCode', cert.facilityRvsfCode],
+    ['qrToken', cert.qrToken],
     ['canonicalHash', cert.canonicalHash],
   ];
   for (const [field, val] of requiredFields) {
     if (typeof val !== 'string' || !val.trim()) {
       throw new Error(
-        `Cannot generate PDF: authoritative Firestore certificate field "${field}" is missing.`
+        `Cannot generate PDF: authoritative database certificate field "${field}" is missing.`
       );
     }
+  }
+  if (!Number.isFinite(Number(cert.manufactureYear)) || Number(cert.manufactureYear) < 1950) {
+    throw new Error(
+      `Cannot generate PDF: invalid manufacture year on certificate ${cert.certificateNumber}.`
+    );
   }
   const brand = getCertificateBrand(cert);
   const certNoUpper = cert.certificateNumber.trim().toUpperCase();
@@ -883,6 +918,31 @@ export function assertAuthoritativeCertificateRecord(cert: CertificateRecord): v
   if (brand === 'parivahan' && certNoUpper.startsWith('SR/')) {
     throw new Error(
       `Cannot generate PDF: Parivahan brand mismatch for certificate number ${cert.certificateNumber}.`
+    );
+  }
+}
+
+export function verifyPdfMatchesRecord(
+  cert: CertificateRecord,
+  verifyUrl: string
+): void {
+  assertAuthoritativeCertificateRecord(cert);
+  let parsed: URL;
+  try {
+    parsed = new URL(verifyUrl, 'https://verify.local');
+  } catch {
+    throw new Error('Cannot generate PDF: verification URL is malformed.');
+  }
+  const urlCertNo = (parsed.searchParams.get('certificateNumber') ?? '').trim().toUpperCase();
+  const urlToken = (parsed.searchParams.get('token') ?? '').trim();
+  if (urlCertNo !== cert.certificateNumber.trim().toUpperCase()) {
+    throw new Error(
+      `Cannot generate PDF: QR certificate number (${urlCertNo}) does not match record (${cert.certificateNumber}).`
+    );
+  }
+  if (urlToken !== cert.qrToken.trim()) {
+    throw new Error(
+      `Cannot generate PDF: QR token does not match certificate record ${cert.certificateNumber}.`
     );
   }
 }
@@ -1747,6 +1807,7 @@ async function renderParivahanReferencePdf(
   doc.roundedRect(qrCardX, qrCardY, qrCardW, qrCardH, 2.8, 2.8, 'FD');
 
   const verifyUrl = buildVerificationUrl(cert, options?.customDomain);
+  verifyPdfMatchesRecord(cert, verifyUrl);
   const qrDataUrl = await generateQrDataUrl(verifyUrl);
 
   const qrImgSize = Math.min(54.0, qrCardH - 35.0);
@@ -2417,6 +2478,7 @@ export async function buildCertificatePdfDoc(
 
   // Right QR Verification Panel (positioned relative to vehTableY)
   const verifyUrl = buildVerificationUrl(cert, options?.customDomain);
+  verifyPdfMatchesRecord(cert, verifyUrl);
   const qrDataUrl = await generateQrDataUrl(verifyUrl);
 
   const qrBoxSize = 33.4;

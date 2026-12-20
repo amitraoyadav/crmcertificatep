@@ -19,9 +19,10 @@ import type {
 } from '../shared/types.ts';
 import {
   buildImmutablePdfStoragePath,
-  computeCanonicalHash,
+  computeCanonicalHashV2,
   computeSha256,
   generateQrToken,
+  verifyCertificateCanonicalHash,
   generateRandomCertificateNumber,
   generateRandomScrappingRegNumber,
   generateRecordId,
@@ -955,10 +956,14 @@ export function createApiApp(): express.Express {
   app.disable('x-powered-by');
 
   // Security headers (iframe-compatible for AI Studio preview, strict everywhere else)
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    const forwardedProto = req.headers['x-forwarded-proto'];
+    if (req.secure || (typeof forwardedProto === 'string' && forwardedProto.split(',')[0].trim() === 'https')) {
+      res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
+    }
     next();
   });
 
@@ -1701,12 +1706,46 @@ export function createApiApp(): express.Express {
     res.json({ authorized: false });
   });
 
-  // Public QR & Certificate Number Verification (No Login Required, Strictly Masked PII)
+  // Public QR & Certificate Number Verification (No Login Required, Strictly Masked PII, Rate-Limited)
+  const VERIFY_WINDOW_MS = 60_000;
+  const VERIFY_MAX_PER_WINDOW = 120;
+  const verifyBuckets = new Map<string, number[]>();
+
   router.get('/verify', async (req, res) => {
     const store = getStore();
     const certNumber = sanitizeText(req.query.certificateNumber, 40).toUpperCase();
     const qrToken = sanitizeText(req.query.token, 128);
     const checkedAt = new Date().toISOString();
+
+    const ipKey = getClientIp(req);
+    const nowMs = Date.now();
+    const existingHits = verifyBuckets.get(ipKey) ?? [];
+    const recentHits = existingHits.filter((ts) => nowMs - ts < VERIFY_WINDOW_MS);
+    if (recentHits.length >= VERIFY_MAX_PER_WINDOW) {
+      const oldest = recentHits[0] ?? nowMs;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + VERIFY_WINDOW_MS - nowMs) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        found: false,
+        verified: false,
+        unavailable: true,
+        integrityMatch: false,
+        tokenMatch: null,
+        certificateNumber: certNumber || undefined,
+        checkedAt,
+        message: `Too many verification requests from this network. Please wait ${retryAfterSec} seconds and retry.`,
+      } satisfies PublicVerificationResult);
+      return;
+    }
+    recentHits.push(nowMs);
+    verifyBuckets.set(ipKey, recentHits);
+    if (verifyBuckets.size > 2000) {
+      for (const [k, hits] of verifyBuckets.entries()) {
+        if (!hits.some((ts) => nowMs - ts < VERIFY_WINDOW_MS)) {
+          verifyBuckets.delete(k);
+        }
+      }
+    }
 
     if (!certNumber) {
       res.status(400).json({
@@ -1745,7 +1784,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    if (!cert) {
+    if (!cert || cert.certificateNumber.trim().toUpperCase() !== certNumber) {
       res.status(404).json({
         found: false,
         verified: false,
@@ -1759,9 +1798,11 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const recomputedHash = computeCanonicalHash(cert);
-    const integrityMatch = timingSafeStringEqual(recomputedHash, cert.canonicalHash);
+    const hashCheck = verifyCertificateCanonicalHash(cert);
+    const recomputedHash = hashCheck.recomputedHash;
+    const integrityMatch = hashCheck.valid;
     const tokenMatch = qrToken ? timingSafeStringEqual(qrToken, cert.qrToken) : null;
+    const verificationMode: 'qr_token' | 'manual_lookup' = qrToken ? 'qr_token' : 'manual_lookup';
     const isVerified =
       integrityMatch && cert.status === 'ACTIVE' && (tokenMatch === null || tokenMatch);
 
@@ -1774,6 +1815,8 @@ export function createApiApp(): express.Express {
       unavailable: false,
       integrityMatch,
       tokenMatch,
+      verificationMode,
+      hashVersion: hashCheck.hashVersion,
       status: cert.status,
       brand,
       brandDisplayName,
@@ -1809,7 +1852,9 @@ export function createApiApp(): express.Express {
             ? 'This certificate has been officially CANCELLED by the issuing authority.'
             : cert.status === 'SOFT_DELETED'
               ? 'This certificate record is ARCHIVED in the permanent registry and is no longer active.'
-              : 'Authentic Certificate Verified — Canonical SHA-256 Digest Matches Authoritative Registry.',
+              : tokenMatch === true
+                ? 'Authentic Certificate Verified via QR Token — Canonical SHA-256 Digest Matches Authoritative Registry.'
+                : 'Certificate Record Matched by Number (Manual Lookup — Scan QR Code for Token Verification).',
     };
 
     res.json(result);
@@ -2097,13 +2142,14 @@ export function createApiApp(): express.Express {
       remarks: updates.remarks ?? '',
       version: nextVersion,
       qrToken: generateQrToken(),
+      hashVersion: 2,
       pdfStoragePath: nextPdfStoragePath,
       updatedAt: now,
       originalRecord: preservedOriginal,
       versionHistory: existing.versionHistory ?? [],
     };
 
-    const nextCanonicalHash = computeCanonicalHash(nextCertBase);
+    const nextCanonicalHash = computeCanonicalHashV2(nextCertBase);
     const nextFields = extractCertificateCoreFields({
       ...nextCertBase,
       canonicalHash: nextCanonicalHash,
@@ -2161,6 +2207,23 @@ export function createApiApp(): express.Express {
     };
 
     await store.saveCertificate(updated);
+    const readBack = await store.getCertificateById(updated.id);
+    if (
+      !readBack ||
+      readBack.id !== updated.id ||
+      readBack.certificateNumber !== updated.certificateNumber ||
+      readBack.scrappingRegNumber !== updated.scrappingRegNumber ||
+      readBack.version !== updated.version ||
+      readBack.ownerName !== updated.ownerName ||
+      readBack.vehicleRegNumber !== updated.vehicleRegNumber ||
+      readBack.canonicalHash !== updated.canonicalHash
+    ) {
+      res.status(503).json({
+        error: 'Post-write verification failed while saving certificate edits. Please retry.',
+        code: 'CERTIFICATE_SAVE_FAILURE',
+      });
+      return;
+    }
     const versionDoc: CertificateVersionDocument = {
       id: `${updated.id}_v${updated.version}_${generateRecordId('ver')}`,
       certificateId: updated.id,
@@ -2252,6 +2315,7 @@ export function createApiApp(): express.Express {
     const softDeletedBase: Omit<CertificateRecord, 'canonicalHash'> = {
       ...existing,
       status: 'SOFT_DELETED',
+      hashVersion: 2,
       deletedAt: now,
       deletedBy: req.session!.username,
       deleteReason: reason,
@@ -2259,10 +2323,15 @@ export function createApiApp(): express.Express {
     };
     const updated: CertificateRecord = {
       ...softDeletedBase,
-      canonicalHash: computeCanonicalHash(softDeletedBase),
+      canonicalHash: computeCanonicalHashV2(softDeletedBase),
     };
 
     await store.saveCertificate(updated);
+    const archivedReadBack = await store.getCertificateById(updated.id);
+    if (!archivedReadBack || archivedReadBack.status !== 'SOFT_DELETED' || archivedReadBack.canonicalHash !== updated.canonicalHash) {
+      res.status(503).json({ error: 'Post-write verification failed while archiving certificate. Please retry.' });
+      return;
+    }
     try {
       await store.appendCertificateVersion({
         id: `${updated.id}_archive_${generateRecordId('ver')}`,
@@ -2341,14 +2410,43 @@ export function createApiApp(): express.Express {
     const headerKey = sanitizeText(req.headers['idempotency-key'], 128);
     const bodyKey = sanitizeText((req.body as Record<string, unknown>)?.idempotencyKey, 128);
     const idempotencyKey = headerKey || bodyKey || generateRecordId('idemp');
+    const requestFingerprint = computeSha256(
+      JSON.stringify({
+        brand: requestedBrand,
+        issueDate: validated.data.issueDate.trim(),
+        handoverDate: validated.data.handoverDate.trim(),
+        ownerName: validated.data.ownerName.trim().toUpperCase(),
+        vehicleRegNumber: normalizeVehicleRegNumber(validated.data.vehicleRegNumber),
+        make: validated.data.make.trim().toUpperCase(),
+        model: validated.data.model.trim().toUpperCase(),
+        manufactureYear: Number(validated.data.manufactureYear),
+        chassisNumber: validated.data.chassisNumber.trim().toUpperCase(),
+        engineNumber: validated.data.engineNumber.trim().toUpperCase(),
+      })
+    );
 
     // Fast path: return existing certificate if this exact submission was already committed
     let settings: SystemSettings;
     try {
       const existingIdemp = await store.getIdempotencyRecord(idempotencyKey);
       if (existingIdemp) {
+        if (
+          existingIdemp.requestFingerprint &&
+          !timingSafeStringEqual(existingIdemp.requestFingerprint, requestFingerprint)
+        ) {
+          res.status(409).json({
+            error:
+              'This submission key was already used for a different certificate payload. Refresh the form and submit again.',
+            code: 'IDEMPOTENCY_PAYLOAD_MISMATCH',
+          });
+          return;
+        }
         const existingCert = await store.getCertificateById(existingIdemp.certificateId);
-        if (existingCert) {
+        if (
+          existingCert &&
+          existingCert.certificateNumber.toUpperCase() ===
+            existingIdemp.certificateNumber.toUpperCase()
+        ) {
           res.status(200).json({
             certificate: existingCert,
             idempotentReplay: true,
@@ -2582,6 +2680,7 @@ export function createApiApp(): express.Express {
         facilityAddress: settings.facilityAddress,
         remarks: input.remarks ?? '',
         qrToken,
+        hashVersion: 2,
         pdfStoragePath,
         ...(approvedOverrideMeta
           ? {
@@ -2602,7 +2701,7 @@ export function createApiApp(): express.Express {
         driveSyncStatus: driveReady ? 'PENDING' : 'NOT_CONFIGURED',
       };
 
-      const canonicalHash = computeCanonicalHash(baseCert);
+      const canonicalHash = computeCanonicalHashV2(baseCert);
       const initialFields = extractCertificateCoreFields({ ...baseCert, canonicalHash });
       const originalRecord: OriginalCertificateSnapshot = {
         version: 1,
@@ -2614,6 +2713,7 @@ export function createApiApp(): express.Express {
         scrappingRegNumber: candidateRegNo,
         canonicalHash,
         qrToken,
+        hashVersion: 2,
         data: initialFields,
       };
 
@@ -2654,6 +2754,7 @@ export function createApiApp(): express.Express {
         const committed = await store.createCertificateAtomic({
           certificate,
           idempotencyKey,
+          requestFingerprint,
           initialVersionDoc,
           ...(approvedOverrideMeta
             ? {
@@ -2708,7 +2809,21 @@ export function createApiApp(): express.Express {
           verifiedReadBack.scrappingRegNumber !== committed.scrappingRegNumber ||
           resolveCertificateBrand(verifiedReadBack) !== requestedBrand ||
           verifiedReadBack.ownerName !== committed.ownerName ||
+          (verifiedReadBack.ownerAddress ?? '') !== (committed.ownerAddress ?? '') ||
+          (verifiedReadBack.idProofType ?? '') !== (committed.idProofType ?? '') ||
+          (verifiedReadBack.idProofNumber ?? '') !== (committed.idProofNumber ?? '') ||
           verifiedReadBack.vehicleRegNumber !== committed.vehicleRegNumber ||
+          verifiedReadBack.make !== committed.make ||
+          verifiedReadBack.model !== committed.model ||
+          Number(verifiedReadBack.manufactureYear) !== Number(committed.manufactureYear) ||
+          verifiedReadBack.chassisNumber !== committed.chassisNumber ||
+          verifiedReadBack.engineNumber !== committed.engineNumber ||
+          verifiedReadBack.issueDate !== committed.issueDate ||
+          verifiedReadBack.handoverDate !== committed.handoverDate ||
+          verifiedReadBack.qrToken !== committed.qrToken ||
+          verifiedReadBack.pdfStoragePath !== committed.pdfStoragePath ||
+          verifiedReadBack.status !== committed.status ||
+          verifiedReadBack.hashVersion !== committed.hashVersion ||
           verifiedReadBack.canonicalHash !== committed.canonicalHash
         ) {
           throw new Error('Post-write database read-back verification failed for newly issued certificate.');
@@ -2766,6 +2881,14 @@ export function createApiApp(): express.Express {
         });
         return;
       } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH') {
+          res.status(409).json({
+            error:
+              'This submission key was already used for a different certificate payload. Refresh the form and submit again.',
+            code: 'IDEMPOTENCY_PAYLOAD_MISMATCH',
+          });
+          return;
+        }
         if ((err as NodeJS.ErrnoException)?.code === 'DUPLICATE_VEHICLE_REGISTRATION') {
           const raceMatch = await findDuplicateVehicleRegistration(
             store,
@@ -3027,6 +3150,7 @@ export function createApiApp(): express.Express {
       normalizedVehicleRegNumber: normalizeVehicleRegNumber(updates.vehicleRegNumber),
       version: existing.version + 1,
       qrToken: generateQrToken(),
+      hashVersion: 2,
       pdfStoragePath: buildImmutablePdfStoragePath(
         existing.id,
         existing.version + 1,
@@ -3037,7 +3161,7 @@ export function createApiApp(): express.Express {
       versionHistory: existing.versionHistory ?? [],
     };
 
-    const nextCanonicalHash = computeCanonicalHash(nextCertBase);
+    const nextCanonicalHash = computeCanonicalHashV2(nextCertBase);
     const nextFields = extractCertificateCoreFields({
       ...nextCertBase,
       canonicalHash: nextCanonicalHash,
@@ -3095,6 +3219,23 @@ export function createApiApp(): express.Express {
     };
 
     await store.saveCertificate(updated);
+    const adminEditReadBack = await store.getCertificateById(updated.id);
+    if (
+      !adminEditReadBack ||
+      adminEditReadBack.id !== updated.id ||
+      adminEditReadBack.certificateNumber !== updated.certificateNumber ||
+      adminEditReadBack.scrappingRegNumber !== updated.scrappingRegNumber ||
+      adminEditReadBack.version !== updated.version ||
+      adminEditReadBack.ownerName !== updated.ownerName ||
+      adminEditReadBack.vehicleRegNumber !== updated.vehicleRegNumber ||
+      adminEditReadBack.canonicalHash !== updated.canonicalHash
+    ) {
+      res.status(503).json({
+        error: 'Post-write verification failed while saving certificate edits. Please retry.',
+        code: 'CERTIFICATE_SAVE_FAILURE',
+      });
+      return;
+    }
     try {
       await store.appendCertificateVersion({
         id: `${updated.id}_v${updated.version}_${generateRecordId('ver')}`,
@@ -3212,6 +3353,7 @@ export function createApiApp(): express.Express {
     const cancelledBase: Omit<CertificateRecord, 'canonicalHash'> = {
       ...existing,
       status: 'CANCELLED',
+      hashVersion: 2,
       cancelledAt: now,
       cancelledBy: req.session!.username,
       cancelReason: reason,
@@ -3219,10 +3361,15 @@ export function createApiApp(): express.Express {
     };
     const updated: CertificateRecord = {
       ...cancelledBase,
-      canonicalHash: computeCanonicalHash(cancelledBase),
+      canonicalHash: computeCanonicalHashV2(cancelledBase),
     };
 
     await store.saveCertificate(updated);
+    const cancelReadBack = await store.getCertificateById(updated.id);
+    if (!cancelReadBack || cancelReadBack.status !== 'CANCELLED' || cancelReadBack.canonicalHash !== updated.canonicalHash) {
+      res.status(503).json({ error: 'Post-write verification failed while cancelling certificate. Please retry.' });
+      return;
+    }
     try {
       await store.appendCertificateVersion({
         id: `${updated.id}_cancel_${generateRecordId('ver')}`,
@@ -3394,6 +3541,7 @@ export function createApiApp(): express.Express {
     const softDeletedBase: Omit<CertificateRecord, 'canonicalHash'> = {
       ...existing,
       status: 'SOFT_DELETED',
+      hashVersion: 2,
       deletedAt: now,
       deletedBy: req.session!.username,
       deleteReason: reason,
@@ -3401,10 +3549,15 @@ export function createApiApp(): express.Express {
     };
     const updated: CertificateRecord = {
       ...softDeletedBase,
-      canonicalHash: computeCanonicalHash(softDeletedBase),
+      canonicalHash: computeCanonicalHashV2(softDeletedBase),
     };
 
     await store.saveCertificate(updated);
+    const adminArchiveReadBack = await store.getCertificateById(updated.id);
+    if (!adminArchiveReadBack || adminArchiveReadBack.status !== 'SOFT_DELETED' || adminArchiveReadBack.canonicalHash !== updated.canonicalHash) {
+      res.status(503).json({ error: 'Post-write verification failed while archiving certificate. Please retry.' });
+      return;
+    }
     try {
       await store.appendCertificateVersion({
         id: `${updated.id}_archive_${generateRecordId('ver')}`,
@@ -3474,6 +3627,7 @@ export function createApiApp(): express.Express {
     const restoredBase: Omit<CertificateRecord, 'canonicalHash'> = {
       ...existing,
       status: existing.cancelledAt ? 'CANCELLED' : 'ACTIVE',
+      hashVersion: 2,
       deletedAt: undefined,
       deletedBy: undefined,
       deleteReason: undefined,
@@ -3481,10 +3635,15 @@ export function createApiApp(): express.Express {
     };
     const updated: CertificateRecord = {
       ...restoredBase,
-      canonicalHash: computeCanonicalHash(restoredBase),
+      canonicalHash: computeCanonicalHashV2(restoredBase),
     };
 
     await store.saveCertificate(updated);
+    const restoreReadBack = await store.getCertificateById(updated.id);
+    if (!restoreReadBack || restoreReadBack.status !== updated.status || restoreReadBack.canonicalHash !== updated.canonicalHash) {
+      res.status(503).json({ error: 'Post-write verification failed while restoring certificate. Please retry.' });
+      return;
+    }
     try {
       await store.appendCertificateVersion({
         id: `${updated.id}_restore_${generateRecordId('ver')}`,

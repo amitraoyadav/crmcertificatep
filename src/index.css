@@ -56,6 +56,12 @@
     touch-action: manipulation;
   }
 
+  /* Clear WCAG-compliant keyboard focus indicator across all interactive controls */
+  button:focus-visible, a:focus-visible, [role="button"]:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid #059669;
+    outline-offset: 2px;
+  }
+
   /* Respect user reduced-motion preferences */
   @media (prefers-reduced-motion: reduce) {
     html {

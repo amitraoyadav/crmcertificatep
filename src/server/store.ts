@@ -20,6 +20,7 @@ import {
   normalizeStoredScryptHash,
   normalizeVehicleRegNumber,
   resolveCertificateBrand,
+  timingSafeStringEqual,
 } from './crypto.ts';
 
 export interface ReservedCertNumberRecord {
@@ -80,6 +81,7 @@ export interface IdempotencyRecord {
   key: string;
   certificateId: string;
   certificateNumber: string;
+  requestFingerprint?: string;
   createdAt: string;
 }
 
@@ -148,6 +150,7 @@ export interface RegistryStore {
   createCertificateAtomic(params: {
     certificate: CertificateRecord;
     idempotencyKey: string;
+    requestFingerprint?: string;
     auditLog: AuditLogEntry;
     initialVersionDoc?: CertificateVersionDocument;
     vehicleRegistrationOverride?: {
@@ -239,7 +242,7 @@ export class StagingMemoryStore implements RegistryStore {
     return {
       ok: true,
       latencyMs: 1,
-      message: 'Local staging memory store active (zero historical data). Set FIREBASE_* env vars in Vercel for production Firestore.',
+      message: 'Local staging memory store active (zero historical data). Configure existing FIREBASE_* env vars and REQUIRE_FIRESTORE=true in production.',
     };
   }
 
@@ -393,6 +396,7 @@ export class StagingMemoryStore implements RegistryStore {
   async createCertificateAtomic(params: {
     certificate: CertificateRecord;
     idempotencyKey: string;
+    requestFingerprint?: string;
     auditLog: AuditLogEntry;
     initialVersionDoc?: CertificateVersionDocument;
     vehicleRegistrationOverride?: {
@@ -413,8 +417,23 @@ export class StagingMemoryStore implements RegistryStore {
     return this.runAtomic(() => {
       const existingIdemp = this.idempotencyKeys.get(params.idempotencyKey);
       if (existingIdemp) {
+        if (
+          existingIdemp.requestFingerprint &&
+          params.requestFingerprint &&
+          !timingSafeStringEqual(existingIdemp.requestFingerprint, params.requestFingerprint)
+        ) {
+          const err = new Error('Idempotency key was already used for a different certificate payload.');
+          (err as NodeJS.ErrnoException).code = 'IDEMPOTENCY_PAYLOAD_MISMATCH';
+          throw err;
+        }
         const existingCert = this.certificates.get(existingIdemp.certificateId);
-        if (existingCert) return structuredClone(existingCert);
+        if (
+          existingCert &&
+          existingCert.certificateNumber.toUpperCase() ===
+            existingIdemp.certificateNumber.toUpperCase()
+        ) {
+          return structuredClone(existingCert);
+        }
       }
 
       const certNo = params.certificate.certificateNumber.toUpperCase();
@@ -536,6 +555,7 @@ export class StagingMemoryStore implements RegistryStore {
         key: params.idempotencyKey,
         certificateId: stored.id,
         certificateNumber: certNo,
+        ...(params.requestFingerprint ? { requestFingerprint: params.requestFingerprint } : {}),
         createdAt: stored.createdAt,
       });
       if (params.initialVersionDoc) {
@@ -1055,6 +1075,43 @@ export interface FirestoreRestStoreConfig {
   apiOrigin?: string;
   tokenUrl?: string;
   maxChunkChars?: number;
+  requestTimeoutMs?: number;
+  tokenTimeoutMs?: number;
+  maxReadRetries?: number;
+}
+
+const DEFAULT_FIRESTORE_TIMEOUT_MS = 12_000;
+const DEFAULT_OAUTH_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_READ_RETRIES = 2;
+const TRANSIENT_FIRESTORE_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+/**
+ * Redacts potential secrets/tokens/PEM material and caps upstream Google API error payloads
+ * so logs and error responses never expose credentials or raw internal dumps.
+ */
+export function sanitizeUpstreamError(raw: string, maxLen = 360): string {
+  const redacted = String(raw || '')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/ya29\.[A-Za-z0-9\-._]+/g, '[REDACTED_ACCESS_TOKEN]')
+    .replace(/eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+/g, '[REDACTED_JWT]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return redacted.length > maxLen ? `${redacted.slice(0, maxLen)}...` : redacted;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === 'AbortError' ||
+    err.name === 'TimeoutError' ||
+    err.name === 'TypeError' ||
+    /ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network/i.test(err.message)
+  );
 }
 
 export class FirestoreRestStore implements RegistryStore {
@@ -1066,7 +1123,11 @@ export class FirestoreRestStore implements RegistryStore {
   private readonly apiOrigin: string;
   private readonly tokenUrl: string;
   private readonly maxChunkChars: number;
+  private readonly requestTimeoutMs: number;
+  private readonly tokenTimeoutMs: number;
+  private readonly maxReadRetries: number;
   private cachedToken: { token: string; expiresAt: number } | null = null;
+  private inFlightTokenPromise: Promise<string> | null = null;
 
   constructor(config: FirestoreRestStoreConfig) {
     this.projectId = config.projectId;
@@ -1076,6 +1137,9 @@ export class FirestoreRestStore implements RegistryStore {
     this.apiOrigin = (config.apiOrigin ?? 'https://firestore.googleapis.com').replace(/\/+$/, '');
     this.tokenUrl = config.tokenUrl ?? 'https://oauth2.googleapis.com/token';
     this.maxChunkChars = config.maxChunkChars ?? BACKUP_CHUNK_MAX_CHARS;
+    this.requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_FIRESTORE_TIMEOUT_MS;
+    this.tokenTimeoutMs = config.tokenTimeoutMs ?? DEFAULT_OAUTH_TIMEOUT_MS;
+    this.maxReadRetries = config.maxReadRetries ?? DEFAULT_MAX_READ_RETRIES;
   }
 
   private get docRoot(): string {
@@ -1086,11 +1150,11 @@ export class FirestoreRestStore implements RegistryStore {
     return `${this.apiOrigin}/v1/${this.docRoot}`;
   }
 
-  private async getAccessToken(): Promise<string> {
-    if (this.cachedToken && Date.now() < this.cachedToken.expiresAt - 60_000) {
-      return this.cachedToken.token;
-    }
+  private invalidateAccessToken(): void {
+    this.cachedToken = null;
+  }
 
+  private async fetchAccessTokenFresh(): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
     const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
     const claim = Buffer.from(
@@ -1108,44 +1172,124 @@ export class FirestoreRestStore implements RegistryStore {
     signer.update(unsigned);
     const signature = signer.sign(this.privateKey, 'base64url');
 
-    const res = await fetch(this.tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-        assertion: `${unsigned}.${signature}`,
-      }),
-    });
+    let res: Response;
+    try {
+      res = await fetch(this.tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        signal: AbortSignal.timeout(this.tokenTimeoutMs),
+        body: new URLSearchParams({
+          grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          assertion: `${unsigned}.${signature}`,
+        }),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? sanitizeUpstreamError(err.message) : 'timeout_or_network';
+      throw new Error(`Google Service Account OAuth2 request failed: ${msg}`);
+    }
 
     if (!res.ok) {
-      const txt = await res.text();
+      const txt = sanitizeUpstreamError(await res.text());
       throw new Error(`Google Service Account OAuth2 error (${res.status}): ${txt}`);
     }
 
-    const data = (await res.json()) as { access_token: string; expires_in: number };
+    const data = (await res.json()) as { access_token?: string; expires_in?: number };
+    if (!data.access_token || typeof data.access_token !== 'string') {
+      throw new Error('Google Service Account OAuth2 response omitted access_token');
+    }
+    const expiresInSec =
+      typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 60
+        ? data.expires_in
+        : 3600;
     this.cachedToken = {
       token: data.access_token,
-      expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
+      expiresAt: Date.now() + expiresInSec * 1000,
     };
     return data.access_token;
   }
 
-  private async fsFetch(url: string, init?: RequestInit): Promise<Response> {
-    const token = await this.getAccessToken();
-    return fetch(url, {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
-      },
+  private async getAccessToken(forceRefresh = false): Promise<string> {
+    if (!forceRefresh && this.cachedToken && Date.now() < this.cachedToken.expiresAt - 60_000) {
+      return this.cachedToken.token;
+    }
+    if (!forceRefresh && this.inFlightTokenPromise) {
+      return this.inFlightTokenPromise;
+    }
+    // Deduplicate concurrent cold-start/refresh token exchanges into a single upstream call
+    const pending = this.fetchAccessTokenFresh().finally(() => {
+      if (this.inFlightTokenPromise === pending) {
+        this.inFlightTokenPromise = null;
+      }
     });
+    this.inFlightTokenPromise = pending;
+    return pending;
+  }
+
+  private async fsFetch(
+    url: string,
+    init?: RequestInit,
+    options?: { idempotent?: boolean }
+  ): Promise<Response> {
+    const isIdempotent = Boolean(options?.idempotent) || (init?.method ?? 'GET').toUpperCase() === 'GET';
+    const maxAttempts = isIdempotent ? this.maxReadRetries + 1 : 1;
+    let refreshedAfter401 = false;
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const token = await this.getAccessToken(refreshedAfter401);
+      try {
+        const res = await fetch(url, {
+          ...init,
+          signal: init?.signal ?? AbortSignal.timeout(this.requestTimeoutMs),
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            ...(init?.headers ?? {}),
+          },
+        });
+
+        // If upstream rejected a cached token (e.g. rotated/revoked early), refresh once and retry
+        if (res.status === 401 && !refreshedAfter401) {
+          this.invalidateAccessToken();
+          refreshedAfter401 = true;
+          const retryToken = await this.getAccessToken(true);
+          return fetch(url, {
+            ...init,
+            signal: init?.signal ?? AbortSignal.timeout(this.requestTimeoutMs),
+            headers: {
+              Authorization: `Bearer ${retryToken}`,
+              'Content-Type': 'application/json',
+              ...(init?.headers ?? {}),
+            },
+          });
+        }
+
+        if (isIdempotent && TRANSIENT_FIRESTORE_STATUSES.has(res.status) && attempt < maxAttempts - 1) {
+          await sleep(120 * Math.pow(2, attempt) + Math.floor(Math.random() * 80));
+          continue;
+        }
+
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (!isIdempotent || !isTransientNetworkError(err) || attempt >= maxAttempts - 1) {
+          const detail = err instanceof Error ? sanitizeUpstreamError(err.message) : 'network_error';
+          throw new Error(`Firestore transport error: ${detail}`);
+        }
+        await sleep(120 * Math.pow(2, attempt) + Math.floor(Math.random() * 80));
+      }
+    }
+
+    const detail = lastError instanceof Error ? sanitizeUpstreamError(lastError.message) : 'network_error';
+    throw new Error(`Firestore request failed after retries: ${detail}`);
   }
 
   private async getDoc<T>(collection: string, docId: string): Promise<T | null> {
     const res = await this.fsFetch(`${this.apiBase}/${collection}/${encodeURIComponent(docId)}`);
     if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`Firestore GET ${collection}/${docId} failed: ${await res.text()}`);
+    if (!res.ok) {
+      throw new Error(`Firestore GET ${collection}/${docId} failed (${res.status}): ${sanitizeUpstreamError(await res.text())}`);
+    }
     const data = (await res.json()) as { fields?: Record<string, FirestoreValue> };
     return fromFirestoreDoc<T>(data);
   }
@@ -1155,7 +1299,9 @@ export class FirestoreRestStore implements RegistryStore {
       method: 'PATCH',
       body: JSON.stringify({ fields: toFirestoreFields(value as Record<string, unknown>) }),
     });
-    if (!res.ok) throw new Error(`Firestore PATCH ${collection}/${docId} failed: ${await res.text()}`);
+    if (!res.ok) {
+      throw new Error(`Firestore PATCH ${collection}/${docId} failed (${res.status}): ${sanitizeUpstreamError(await res.text())}`);
+    }
   }
 
   private async deleteDoc(collection: string, docId: string): Promise<void> {
@@ -1163,7 +1309,7 @@ export class FirestoreRestStore implements RegistryStore {
       method: 'DELETE',
     });
     if (!res.ok && res.status !== 404) {
-      throw new Error(`Firestore DELETE ${collection}/${docId} failed: ${await res.text()}`);
+      throw new Error(`Firestore DELETE ${collection}/${docId} failed (${res.status}): ${sanitizeUpstreamError(await res.text())}`);
     }
   }
 
@@ -1176,7 +1322,9 @@ export class FirestoreRestStore implements RegistryStore {
       if (pageToken) qs.set('pageToken', pageToken);
       const res = await this.fsFetch(`${this.apiBase}/${collection}?${qs.toString()}`);
       if (res.status === 404) return [];
-      if (!res.ok) throw new Error(`Firestore LIST ${collection} failed: ${await res.text()}`);
+      if (!res.ok) {
+        throw new Error(`Firestore LIST ${collection} failed (${res.status}): ${sanitizeUpstreamError(await res.text())}`);
+      }
       const data = (await res.json()) as {
         documents?: Array<{ fields?: Record<string, FirestoreValue> }>;
         nextPageToken?: string;
@@ -1187,6 +1335,9 @@ export class FirestoreRestStore implements RegistryStore {
       pageToken = data.nextPageToken ?? '';
       pages++;
     } while (pageToken && pages < 1000);
+    if (pageToken) {
+      throw new Error(`Firestore LIST ${collection} exceeded safe pagination cap (500,000 docs); refusing truncated read.`);
+    }
     return items;
   }
 
@@ -1196,18 +1347,22 @@ export class FirestoreRestStore implements RegistryStore {
     orderByField: string,
     limit: number
   ): Promise<T[]> {
-    const res = await this.fsFetch(`${this.apiBase}:runQuery`, {
-      method: 'POST',
-      body: JSON.stringify({
-        structuredQuery: {
-          from: [{ collectionId: collection }],
-          orderBy: [{ field: { fieldPath: orderByField }, direction: 'DESCENDING' }],
-          limit,
-        },
-      }),
-    });
+    const res = await this.fsFetch(
+      `${this.apiBase}:runQuery`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: collection }],
+            orderBy: [{ field: { fieldPath: orderByField }, direction: 'DESCENDING' }],
+            limit,
+          },
+        }),
+      },
+      { idempotent: true }
+    );
     if (!res.ok) {
-      throw new Error(`Firestore ordered query on ${collection} failed: ${await res.text()}`);
+      throw new Error(`Firestore ordered query on ${collection} failed (${res.status}): ${sanitizeUpstreamError(await res.text())}`);
     }
     const rows = (await res.json()) as Array<{ document?: { fields?: Record<string, FirestoreValue> } }>;
     const items: T[] = [];
@@ -1221,19 +1376,23 @@ export class FirestoreRestStore implements RegistryStore {
 
   // Spark-efficient aggregation COUNT (1 read per 1,000 index entries instead of downloading all docs)
   async countCollection(collection: string): Promise<number> {
-    const res = await this.fsFetch(`${this.apiBase}:runAggregationQuery`, {
-      method: 'POST',
-      body: JSON.stringify({
-        structuredAggregationQuery: {
-          structuredQuery: {
-            from: [{ collectionId: collection }],
+    const res = await this.fsFetch(
+      `${this.apiBase}:runAggregationQuery`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          structuredAggregationQuery: {
+            structuredQuery: {
+              from: [{ collectionId: collection }],
+            },
+            aggregations: [{ alias: 'total', count: {} }],
           },
-          aggregations: [{ alias: 'total', count: {} }],
-        },
-      }),
-    });
+        }),
+      },
+      { idempotent: true }
+    );
     if (!res.ok) {
-      throw new Error(`Firestore COUNT aggregation on ${collection} failed: ${await res.text()}`);
+      throw new Error(`Firestore COUNT aggregation on ${collection} failed (${res.status}): ${sanitizeUpstreamError(await res.text())}`);
     }
     const rows = (await res.json()) as Array<{
       result?: { aggregateFields?: { total?: { integerValue?: string } } };
@@ -1487,21 +1646,25 @@ export class FirestoreRestStore implements RegistryStore {
     const key = normalizeVehicleRegNumber(normalizedReg);
     if (!key) return [];
     // First try fast indexed query on normalizedVehicleRegNumber
-    const res = await this.fsFetch(`${this.apiBase}:runQuery`, {
-      method: 'POST',
-      body: JSON.stringify({
-        structuredQuery: {
-          from: [{ collectionId: 'certificates' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'normalizedVehicleRegNumber' },
-              op: 'EQUAL',
-              value: { stringValue: key },
+    const res = await this.fsFetch(
+      `${this.apiBase}:runQuery`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'certificates' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'normalizedVehicleRegNumber' },
+                op: 'EQUAL',
+                value: { stringValue: key },
+              },
             },
           },
-        },
-      }),
-    });
+        }),
+      },
+      { idempotent: true }
+    );
     const indexedMatches: CertificateRecord[] = [];
     if (res.ok) {
       const rows = (await res.json()) as Array<{ document?: { fields?: Record<string, FirestoreValue> } }>;
@@ -1529,6 +1692,7 @@ export class FirestoreRestStore implements RegistryStore {
   async createCertificateAtomic(params: {
     certificate: CertificateRecord;
     idempotencyKey: string;
+    requestFingerprint?: string;
     auditLog: AuditLogEntry;
     initialVersionDoc?: CertificateVersionDocument;
     vehicleRegistrationOverride?: {
@@ -1548,8 +1712,23 @@ export class FirestoreRestStore implements RegistryStore {
   }): Promise<CertificateRecord> {
     const existingIdemp = await this.getIdempotencyRecord(params.idempotencyKey);
     if (existingIdemp) {
+      if (
+        existingIdemp.requestFingerprint &&
+        params.requestFingerprint &&
+        !timingSafeStringEqual(existingIdemp.requestFingerprint, params.requestFingerprint)
+      ) {
+        const err = new Error('Idempotency key was already used for a different certificate payload.');
+        (err as NodeJS.ErrnoException).code = 'IDEMPOTENCY_PAYLOAD_MISMATCH';
+        throw err;
+      }
       const existingCert = await this.getCertificateById(existingIdemp.certificateId);
-      if (existingCert) return existingCert;
+      if (
+        existingCert &&
+        existingCert.certificateNumber.toUpperCase() ===
+          existingIdemp.certificateNumber.toUpperCase()
+      ) {
+        return existingCert;
+      }
     }
 
     const certKey = encodeDocKey(params.certificate.certificateNumber.toUpperCase());
@@ -1604,6 +1783,7 @@ export class FirestoreRestStore implements RegistryStore {
             key: params.idempotencyKey,
             certificateId: params.certificate.id,
             certificateNumber: params.certificate.certificateNumber.toUpperCase(),
+            ...(params.requestFingerprint ? { requestFingerprint: params.requestFingerprint } : {}),
             createdAt: params.certificate.createdAt,
           }),
         },
@@ -1714,8 +1894,23 @@ export class FirestoreRestStore implements RegistryStore {
         // Check if this was an idempotent retry race
         const raceIdemp = await this.getIdempotencyRecord(params.idempotencyKey);
         if (raceIdemp) {
+          if (
+            raceIdemp.requestFingerprint &&
+            params.requestFingerprint &&
+            !timingSafeStringEqual(raceIdemp.requestFingerprint, params.requestFingerprint)
+          ) {
+            const err = new Error('Idempotency key was already used for a different certificate payload.');
+            (err as NodeJS.ErrnoException).code = 'IDEMPOTENCY_PAYLOAD_MISMATCH';
+            throw err;
+          }
           const raceCert = await this.getCertificateById(raceIdemp.certificateId);
-          if (raceCert) return raceCert;
+          if (
+            raceCert &&
+            raceCert.certificateNumber.toUpperCase() ===
+              raceIdemp.certificateNumber.toUpperCase()
+          ) {
+            return raceCert;
+          }
         }
         // Check if the conflict came from concurrent duplicate vehicle registration
         if (normalizedVehReg && !params.vehicleRegistrationOverride) {
@@ -1797,23 +1992,27 @@ export class FirestoreRestStore implements RegistryStore {
 
   async getCertificateByNumber(certNumber: string): Promise<CertificateRecord | null> {
     const target = certNumber.trim().toUpperCase();
-    const res = await this.fsFetch(`${this.apiBase}:runQuery`, {
-      method: 'POST',
-      body: JSON.stringify({
-        structuredQuery: {
-          from: [{ collectionId: 'certificates' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'certificateNumber' },
-              op: 'EQUAL',
-              value: { stringValue: target },
+    const res = await this.fsFetch(
+      `${this.apiBase}:runQuery`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'certificates' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'certificateNumber' },
+                op: 'EQUAL',
+                value: { stringValue: target },
+              },
             },
+            limit: 1,
           },
-          limit: 1,
-        },
-      }),
-    });
-    if (!res.ok) throw new Error(`Firestore query failed: ${await res.text()}`);
+        }),
+      },
+      { idempotent: true }
+    );
+    if (!res.ok) throw new Error(`Firestore query failed (${res.status}): ${sanitizeUpstreamError(await res.text())}`);
     const rows = (await res.json()) as Array<{ document?: { fields?: Record<string, FirestoreValue> } }>;
     const doc = rows.find((r) => r.document)?.document;
     return doc ? fromFirestoreDoc<CertificateRecord>(doc) : null;
@@ -2163,7 +2362,7 @@ class UnconfiguredProductionStore implements RegistryStore {
 
   private fail(): never {
     const err = new Error(
-      `Production Firestore database is not configured. Add ${this.missingEnvVars.join(', ')} in Vercel Environment Variables.`
+      `Production Firestore database is not configured. Configure ${this.missingEnvVars.join(', ')} (and REQUIRE_FIRESTORE=true) in your production environment variables (Cloud Run Secret Manager / Variables or Vercel Environment Variables).`
     );
     (err as NodeJS.ErrnoException).code = 'FIRESTORE_UNCONFIGURED';
     throw err;
@@ -2173,7 +2372,7 @@ class UnconfiguredProductionStore implements RegistryStore {
     return {
       ok: false,
       latencyMs: 0,
-      message: `Missing Vercel Firestore environment variables: ${this.missingEnvVars.join(', ')}`,
+      message: `Missing production Firestore environment variables: ${this.missingEnvVars.join(', ')}`,
     };
   }
   async getCredentials() { return null; }
@@ -2266,9 +2465,13 @@ export function getStore(): RegistryStore {
     return singletonStore;
   }
 
-  // On Vercel production, strictly prevent falling back to ephemeral in-memory storage
-  const isVercelDeployment = process.env.VERCEL === '1' || process.env.REQUIRE_FIRESTORE === 'true';
-  if (isVercelDeployment) {
+  // In production cloud deployments (Vercel, Cloud Run production, or explicit REQUIRE_FIRESTORE),
+  // strictly refuse to fall back to ephemeral in-memory storage.
+  const isProductionCloudDeployment =
+    process.env.VERCEL === '1' ||
+    process.env.REQUIRE_FIRESTORE === 'true' ||
+    (process.env.NODE_ENV === 'production' && Boolean(process.env.K_SERVICE));
+  if (isProductionCloudDeployment) {
     const missing: string[] = [];
     if (!projectId) missing.push('FIREBASE_PROJECT_ID');
     if (!clientEmail) missing.push('FIREBASE_CLIENT_EMAIL');

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -33,20 +33,49 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [showFullHash, setShowFullHash] = useState(false);
+  const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const runVerification = async (certNumber: string, token?: string) => {
     const trimmed = certNumber.trim();
     if (!trimmed) return;
+    const requestId = ++requestSeqRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    // Immediately clear previous customer's result & QR before starting a new lookup
     setLoading(true);
     setError(null);
+    setResult(null);
+    setQrDataUrl('');
     setShowFullHash(false);
     try {
-      const data = await api.verifyPublicCertificate(trimmed, token);
+      const data = await api.verifyPublicCertificate(trimmed, token, {
+        signal: controller.signal,
+      });
+      if (requestId !== requestSeqRef.current || controller.signal.aborted) return;
+      if (
+        data.found &&
+        data.certificateNumber &&
+        data.certificateNumber.trim().toUpperCase() !== trimmed.toUpperCase()
+      ) {
+        setError('Verification response mismatch detected. Previous result cleared — please retry.');
+        setResult(null);
+        setQrDataUrl('');
+        return;
+      }
       setResult(data);
-    } catch {
+    } catch (err) {
+      if (requestId !== requestSeqRef.current || controller.signal.aborted) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
+      setResult(null);
+      setQrDataUrl('');
       setError('Unable to reach the verification service. Please try again.');
     } finally {
-      setLoading(false);
+      if (requestId === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -54,6 +83,9 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
     if (initialCertNumber.trim()) {
       void runVerification(initialCertNumber, initialToken);
     }
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [initialCertNumber, initialToken]);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -67,9 +99,15 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
   };
 
   // Strictly verified ONLY when backend confirms record exists, status is ACTIVE,
-  // SHA-256 canonical digest matches, and token (if supplied) matches.
+  // SHA-256 canonical digest matches, database is reachable, and token (if supplied) matches.
   const isStrictlyVerified = Boolean(
-    result && result.found && result.verified && result.integrityMatch
+    result &&
+      result.found &&
+      result.verified &&
+      result.integrityMatch &&
+      result.status === 'ACTIVE' &&
+      result.tokenMatch !== false &&
+      !result.unavailable
   );
 
   const canonicalVerifyUrl = useMemo(() => {
@@ -194,6 +232,7 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
         </section>
 
         {/* Verification Outcome Display */}
+        <div aria-live="polite" className="space-y-6">
         {result && (
           <div className="space-y-6">
             {result.unavailable ? (
@@ -210,9 +249,9 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
                     <AlertTriangle className="w-8 h-8 sm:w-10 sm:h-10 text-white" />
                   </div>
 
-                  <div className="mt-5 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] sm:text-xs font-bold tracking-wider uppercase max-w-full">
-                    <span className="wrap-safe">DATABASE CONNECTION UNAVAILABLE</span>
-                  </div>
+                  <p className="mt-5 text-xs font-semibold tracking-wider text-amber-900">
+                    Database Connection Unavailable
+                  </p>
 
                   <h2 className="mt-3.5 font-serif text-xl sm:text-3xl font-bold text-amber-950 tracking-tight wrap-safe">
                     VERIFICATION TEMPORARILY UNAVAILABLE
@@ -259,21 +298,26 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
                     <Check className="w-9 h-9 sm:w-12 sm:h-12 text-white" strokeWidth={3} />
                   </div>
 
-                  {/* Clear Green Status Badge */}
-                  <div className="mt-5 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-emerald-100/90 border border-emerald-200 text-[#046C4E] text-[11px] sm:text-xs font-bold tracking-wider uppercase max-w-full">
-                    <ShieldCheck className="w-3.5 h-3.5 text-[#009A5E] shrink-0" />
-                    <span>AUTHENTIC CERTIFICATE</span>
+                  {/* Clear Green Status Label */}
+                  <div className="mt-5 inline-flex items-center gap-1.5 text-[#046C4E] text-xs font-semibold tracking-wider max-w-full">
+                    <ShieldCheck className="w-4 h-4 text-[#009A5E] shrink-0" />
+                    <span>
+                      {result.tokenMatch === true
+                        ? 'QR Token Authenticated'
+                        : 'Manual Number Match'}
+                    </span>
                   </div>
 
                   {/* Primary Verified Heading */}
                   <h2 className="mt-3.5 font-serif text-xl sm:text-4xl font-bold text-[#0B1F3A] tracking-tight wrap-safe">
-                    ✓ VERIFIED CERTIFICATE
+                    ✓ {result.tokenMatch === true ? 'VERIFIED CERTIFICATE' : 'CERTIFICATE RECORD FOUND'}
                   </h2>
 
                   {/* Authoritative Subtitle (No Government/RTO claim) */}
                   <p className="mt-2.5 text-sm sm:text-base text-[#065F46] max-w-xl mx-auto leading-relaxed">
-                    Certificate successfully verified against {issuingBrandPossessive} authorized
-                    database.
+                    {result.tokenMatch === true
+                      ? `Certificate and QR token successfully verified against ${issuingBrandPossessive} authorized database.`
+                      : `Matched by certificate number against ${issuingBrandPossessive} database. Scan the printed QR code to confirm token authenticity.`}
                   </p>
 
                   {/* Certificate Number & Issuing Brand Highlight */}
@@ -487,9 +531,9 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
                     <ShieldAlert className="w-8 h-8 sm:w-10 sm:h-10 text-white" />
                   </div>
 
-                  <div className="mt-5 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] sm:text-xs font-bold tracking-wider uppercase max-w-full">
-                    <span className="wrap-safe">ARCHIVED RECORD — NOT ACTIVE</span>
-                  </div>
+                  <p className="mt-5 text-xs font-semibold tracking-wider text-amber-900">
+                    Archived Record · Not Active
+                  </p>
 
                   <h2 className="mt-3.5 font-serif text-xl sm:text-3xl font-bold text-slate-900 tracking-tight wrap-safe">
                     ARCHIVED CERTIFICATE
@@ -586,15 +630,13 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
                     )}
                   </div>
 
-                  <div className="mt-5 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-100 border border-red-200 text-red-800 text-[11px] sm:text-xs font-bold tracking-wider uppercase max-w-full">
-                    <span className="wrap-safe">
-                      {result.found && result.status === 'CANCELLED'
-                        ? 'CERTIFICATE CANCELLED'
-                        : result.found
-                          ? 'INTEGRITY / TOKEN MISMATCH'
-                          : 'NOT FOUND'}
-                    </span>
-                  </div>
+                  <p className="mt-5 text-xs font-semibold tracking-wider text-red-800">
+                    {result.found && result.status === 'CANCELLED'
+                      ? 'Certificate Cancelled'
+                      : result.found
+                        ? 'Integrity or Token Mismatch'
+                        : 'Record Not Found'}
+                  </p>
 
                   <h2 className="mt-3.5 font-serif text-xl sm:text-3xl font-bold text-red-950 tracking-tight wrap-safe">
                     {result.found && result.status === 'CANCELLED'
@@ -647,6 +689,7 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
             )}
           </div>
         )}
+        </div>
       </main>
     </div>
   );

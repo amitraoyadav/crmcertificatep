@@ -205,7 +205,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 {authStatus.storageMode === 'firestore'
                   ? `Firestore (${authStatus.firestoreProjectId})`
                   : authStatus.storageMode === 'firestore_unconfigured'
-                    ? 'Awaiting Vercel Firestore Env Vars'
+                    ? 'Awaiting Production Firestore Config'
                     : 'Local Dev Staging Memory'}
               </span>
             </div>
@@ -219,8 +219,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   Production Firestore Configuration Required
                 </p>
                 <p>
-                  This Vercel deployment refuses ephemeral writes until your fresh Google Cloud
-                  Firestore service account variables are configured in Vercel Project Settings:
+                  This production deployment refuses ephemeral in-memory writes until your existing
+                  Google Cloud Firestore service account variables (plus{' '}
+                  <code className="font-mono">REQUIRE_FIRESTORE=true</code>) are configured in your
+                  hosting platform (Cloud Run Secret Manager / Variables or Vercel):
                 </p>
                 <p className="font-mono text-amber-900 break-all">
                   {(authStatus.missingFirestoreEnvVars ?? [
@@ -256,9 +258,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 </h2>
                 <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
                   No server environment credentials were detected yet. Set your initial role
-                  passwords below to lock and activate this fresh registry. All passwords are
-                  hashed server-side with salted scrypt. For Vercel production, configure the
-                  corresponding environment variables directly in Vercel Project Settings.
+                  passwords below to lock and activate this registry. All passwords are hashed
+                  server-side with salted scrypt. For production, configure existing Firestore
+                  credentials directly in your hosting environment settings.
                 </p>
 
                 <form onSubmit={handleBootstrap} className="mt-6 space-y-4">

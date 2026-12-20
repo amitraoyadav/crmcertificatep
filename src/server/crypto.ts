@@ -452,6 +452,85 @@ export function computeCanonicalHash(
     .digest('hex');
 }
 
+export function computeCanonicalHashV2(
+  cert: Pick<
+    CertificateRecord,
+    | 'brand'
+    | 'certificateNumber'
+    | 'scrappingRegNumber'
+    | 'status'
+    | 'version'
+    | 'issueDate'
+    | 'handoverDate'
+    | 'ownerName'
+    | 'ownerAddress'
+    | 'idProofType'
+    | 'idProofNumber'
+    | 'vehicleRegNumber'
+    | 'make'
+    | 'model'
+    | 'manufactureYear'
+    | 'chassisNumber'
+    | 'engineNumber'
+    | 'unhideChassisEngine'
+    | 'rtoAuthority'
+    | 'facilityName'
+    | 'facilityRvsfCode'
+    | 'facilityAddress'
+    | 'remarks'
+    | 'qrToken'
+  >
+): string {
+  const brand = resolveCertificateBrand(cert);
+  const canonicalPayload = {
+    hashVersion: 2,
+    brand: brand === 'scrap_route' ? 'SCRAP_ROUTE' : 'PARIVAHAN',
+    certificateNumber: cert.certificateNumber.trim().toUpperCase(),
+    scrappingRegNumber: cert.scrappingRegNumber.trim().toUpperCase(),
+    status: cert.status,
+    version: cert.version,
+    issueDate: cert.issueDate.trim(),
+    handoverDate: cert.handoverDate.trim(),
+    ownerName: cert.ownerName.trim().toUpperCase(),
+    ownerAddress: (cert.ownerAddress ?? '').trim().toUpperCase(),
+    idProofType: (cert.idProofType ?? '').trim().toUpperCase(),
+    idProofNumber: (cert.idProofNumber ?? '').trim().toUpperCase(),
+    vehicleRegNumber: cert.vehicleRegNumber.trim().toUpperCase(),
+    make: cert.make.trim().toUpperCase(),
+    model: cert.model.trim().toUpperCase(),
+    manufactureYear: Number(cert.manufactureYear),
+    chassisNumber: cert.chassisNumber.trim().toUpperCase(),
+    engineNumber: cert.engineNumber.trim().toUpperCase(),
+    unhideChassisEngine: Boolean(cert.unhideChassisEngine),
+    rtoAuthority: (cert.rtoAuthority ?? '').trim().toUpperCase(),
+    facilityName: (cert.facilityName ?? '').trim().toUpperCase(),
+    facilityRvsfCode: (cert.facilityRvsfCode ?? '').trim().toUpperCase(),
+    facilityAddress: (cert.facilityAddress ?? '').trim().toUpperCase(),
+    remarks: (cert.remarks ?? '').trim(),
+    qrToken: cert.qrToken,
+  };
+
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(canonicalPayload))
+    .digest('hex');
+}
+
+export function verifyCertificateCanonicalHash(cert: CertificateRecord): {
+  valid: boolean;
+  recomputedHash: string;
+  hashVersion: 1 | 2;
+} {
+  const hashVersion: 1 | 2 = cert.hashVersion === 2 ? 2 : 1;
+  const recomputedHash =
+    hashVersion === 2 ? computeCanonicalHashV2(cert) : computeCanonicalHash(cert);
+  const valid =
+    typeof cert.canonicalHash === 'string' &&
+    cert.canonicalHash.length > 0 &&
+    timingSafeStringEqual(recomputedHash, cert.canonicalHash);
+  return { valid, recomputedHash, hashVersion };
+}
+
 export function computeSha256(data: string): string {
   return crypto.createHash('sha256').update(data, 'utf8').digest('hex');
 }

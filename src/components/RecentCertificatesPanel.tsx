@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { CertificateRecord } from '../shared/types';
+import { api } from '../lib/api';
 import {
   downloadCertificatePdf,
   getCertificateBrand,
@@ -50,6 +51,32 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
   const [confirmDeleteCert, setConfirmDeleteCert] = useState<CertificateRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
+  const handleDownloadPdf = async (cert: CertificateRecord) => {
+    setPdfError(null);
+    try {
+      const res = await api.getCertificateById(cert.id);
+      const fresh = res?.certificate;
+      if (
+        !fresh ||
+        fresh.id !== cert.id ||
+        fresh.certificateNumber.trim().toUpperCase() !==
+          cert.certificateNumber.trim().toUpperCase()
+      ) {
+        throw new Error(
+          'Authoritative record mismatch detected. PDF download was stopped to protect accuracy.'
+        );
+      }
+      await downloadCertificatePdf(fresh, pdfBranding);
+    } catch (err) {
+      setPdfError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to fetch authoritative certificate record for PDF download. Please retry.'
+      );
+    }
+  };
 
   const handleConfirmDelete = async () => {
     if (!confirmDeleteCert || deleting) return;
@@ -124,6 +151,23 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
           </div>
         )}
 
+        {pdfError && (
+          <div
+            role="alert"
+            className="px-6 py-3 bg-red-50 border-b border-red-200 flex items-center justify-between gap-3 text-xs font-medium text-red-900"
+          >
+            <span>{pdfError}</span>
+            <button
+              type="button"
+              onClick={() => setPdfError(null)}
+              aria-label="Dismiss PDF error"
+              className="text-red-700 hover:text-red-900 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {loading && !hasLoadedOnce ? (
           <div className="p-8 text-center text-sm text-slate-500">Synchronizing recent certificates from Firestore...</div>
         ) : certificates.length === 0 && syncError ? (
@@ -157,15 +201,14 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
                   <article key={cert.id} className="p-4 space-y-3 min-w-0">
                     <div className="flex items-start justify-between gap-2 min-w-0">
                       <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                           <span className="font-mono font-bold text-sm text-[#0B1F3A] tabular-nums break-all">
                             {cert.certificateNumber}
                           </span>
+                          <span className="text-slate-300" aria-hidden="true">·</span>
                           <span
-                            className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border shrink-0 ${
-                              isSr
-                                ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
-                                : 'bg-blue-50 text-[#0B1F3A] border-blue-200'
+                            className={`text-[11px] font-semibold shrink-0 ${
+                              isSr ? 'text-[#059669]' : 'text-[#0B1F3A]'
                             }`}
                           >
                             {isSr ? 'Scrap Route' : 'Parivahan'}
@@ -223,7 +266,7 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
                       </button>
                       <button
                         type="button"
-                        onClick={() => void downloadCertificatePdf(cert, pdfBranding)}
+                        onClick={() => void handleDownloadPdf(cert)}
                         className="flex-1 min-w-[78px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#132f57] text-xs font-semibold text-white cursor-pointer"
                       >
                         <Download className="w-3.5 h-3.5" />
@@ -347,7 +390,7 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
                         </button>
                         <button
                           type="button"
-                          onClick={() => void downloadCertificatePdf(cert, pdfBranding)}
+                          onClick={() => void handleDownloadPdf(cert)}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#0B1F3A] hover:bg-[#132f57] text-xs font-medium text-white cursor-pointer whitespace-nowrap"
                         >
                           <Download className="w-3.5 h-3.5" />

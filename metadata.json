@@ -1,0 +1,8 @@
+{
+  "name": "Parivahan Scrappers — Certificate Management System",
+  "description": "Independent vehicle scrapping certificate issuance, cryptographic registry, PDF generation, and public QR verification system for Parivahan Scrappers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,41 @@
+node_modules/
+build/
+dist/
+coverage/
+.vercel/
+.DS_Store
+*.log
+
+# Local environment files (keep .env.example tracked)
+.env
+.env.*
+.env.local
+.env.production
+.env.development
+.env.*.local
+!.env.example
+
+# Firebase service accounts, private keys, and credentials
+*service-account*.json
+*service_account*.json
+*firebase-adminsdk*.json
+crm-certificates-*.json
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local backups, historical exports, and generated certificate PDFs
+database_backups/
+vault_backups/
+historical_exports/
+certificates.json
+MASTER_CERTIFICATE_REGISTRY.json
+ALL_920_CERTIFICATES.json
+COMPLETE_LIVE_DATABASE_BACKUP.json
+authoritativePreservedCertificates.json
+PS_*.pdf
+PS-*.pdf
+public/assets/aistudio/
+

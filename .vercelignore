@@ -1,0 +1,46 @@
+# Local environment files — Vercel must use dashboard Environment Variables only
+.env
+.env.*
+.env.local
+.env.production
+.env.development
+.env.*.local
+!.env.example
+
+# Firebase service-account JSON files, private keys, and credential files
+*service-account*.json
+*service_account*.json
+*firebase-adminsdk*.json
+crm-certificates-*.json
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Local backups, historical data exports, and generated certificate PDFs
+database_backups/
+vault_backups/
+historical_exports/
+backups/
+*.bak
+*.backup
+certificates.json
+MASTER_CERTIFICATE_REGISTRY.json
+ALL_920_CERTIFICATES.json
+COMPLETE_LIVE_DATABASE_BACKUP.json
+authoritativePreservedCertificates.json
+PS_*.pdf
+PS-*.pdf
+
+# Local development and build artifacts
+.git/
+node_modules/
+dist/
+build/
+coverage/
+.DS_Store
+*.log
+public/assets/aistudio/

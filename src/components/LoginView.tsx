@@ -202,10 +202,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
               <span>{authStatus.facilityName}</span>
               <span className="mx-2">·</span>
               <span>
-                {authStatus.storageMode === 'firestore'
-                  ? `Firestore (${authStatus.firestoreProjectId})`
-                  : authStatus.storageMode === 'firestore_unconfigured'
-                    ? 'Awaiting Production Firestore Config'
+                {authStatus.storageMode === 'supabase'
+                  ? `Supabase (${authStatus.databaseHost || 'PostgreSQL'})`
+                  : authStatus.storageMode === 'supabase_unconfigured'
+                    ? 'Awaiting Production Supabase Config'
                     : 'Local Dev Staging Memory'}
               </span>
             </div>
@@ -213,23 +213,22 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
           {/* Right Auth Form Panel */}
           <section className="lg:col-span-7 min-w-0 p-5 sm:p-8 lg:p-10 flex flex-col justify-center">
-            {authStatus.storageMode === 'firestore_unconfigured' && (
+            {authStatus.storageMode === 'supabase_unconfigured' && (
               <div className="mb-6 p-3.5 sm:p-4 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-xs space-y-1.5 wrap-safe">
                 <p className="font-semibold text-sm">
-                  Production Firestore Configuration Required
+                  Production Supabase Configuration Required
                 </p>
                 <p>
-                  This production deployment refuses ephemeral in-memory writes until your existing
-                  Google Cloud Firestore service account variables (plus{' '}
-                  <code className="font-mono">REQUIRE_FIRESTORE=true</code>) are configured in your
-                  hosting platform (Cloud Run Secret Manager / Variables or Vercel):
+                  This production deployment refuses ephemeral in-memory writes until your
+                  Supabase PostgreSQL server variables (plus{' '}
+                  <code className="font-mono">REQUIRE_SUPABASE=true</code>) are configured in your
+                  hosting platform:
                 </p>
                 <p className="font-mono text-amber-900 break-all">
-                  {(authStatus.missingFirestoreEnvVars ?? [
-                    'FIREBASE_PROJECT_ID',
-                    'FIREBASE_CLIENT_EMAIL',
-                    'FIREBASE_PRIVATE_KEY',
-                  ]).join(', ')}
+                  {(authStatus.missingDatabaseEnvVars && authStatus.missingDatabaseEnvVars.length > 0
+                    ? authStatus.missingDatabaseEnvVars
+                    : ['Server-side Supabase URL and secret key']
+                  ).join(', ')}
                 </p>
               </div>
             )}
@@ -259,7 +258,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
                   No server environment credentials were detected yet. Set your initial role
                   passwords below to lock and activate this registry. All passwords are hashed
-                  server-side with salted scrypt. For production, configure existing Firestore
+                  server-side with salted scrypt. For production, configure Supabase PostgreSQL
                   credentials directly in your hosting environment settings.
                 </p>
 

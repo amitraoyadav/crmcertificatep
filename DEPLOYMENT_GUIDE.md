@@ -1,105 +1,85 @@
 # Parivahan Scrappers — Independent Production Deployment Guide
 
-This application has **zero runtime dependency on Google AI Studio** and **zero historical certificate data**. It is structured for independent GitHub source control, Vercel hosting (static frontend + stateless Node.js APIs), and your own fresh Google Cloud Firestore database on the **Firebase Spark (Free) plan**.
+This application has **zero dependency on Firebase/Firestore** and **zero historical certificate data**. It uses a **brand-new, empty Supabase PostgreSQL database** as its ONLY production database, with Row Level Security (RLS) enforced across all tables and all privileged access restricted strictly to the server-side `service_role` key.
 
 ---
 
-## 1. Create a Fresh Firebase / Google Cloud Firestore Database (Spark Free Plan Compatible)
+## 1. Create a Fresh Supabase Project & Apply the SQL Migration
 
-1. Open the [Firebase Console](https://console.firebase.google.com/) and create a **brand-new Firebase project** (for example, `crm-certificates` — do not connect to your old certificate project).
-2. Enable **Cloud Firestore** in **Production Mode** using the **`(default)`** database ID.
-   - *Spark (Free) Plan note:* Keeping the database ID as `(default)` and hosting API routes on Vercel avoids requiring the paid Blaze plan.
-3. Publish the included zero-trust `firestore.rules` file (`allow read, write: if false;` on all client paths — all authorized access runs exclusively through your server-side Vercel API).
-4. In **Google Cloud Console -> IAM & Admin -> Service Accounts** (for your new project):
-   - Create a dedicated service account (e.g. `parivahan-vercel-api`).
-   - Grant it only the **Cloud Datastore User** (`roles/datastore.user`) role.
-   - Generate a JSON key and extract `client_email` and `private_key` (never commit the JSON key file to GitHub).
+1. Open the [Supabase Dashboard](https://supabase.com/dashboard) and create a **brand-new Supabase project** (do not connect to or import any previous Firebase/Firestore records or backups).
+2. Open **SQL Editor -> New query** in your new Supabase project.
+3. Paste the full contents of [`supabase/migrations/001_initial_schema.sql`](./supabase/migrations/001_initial_schema.sql) and run it once.
+   - Creates `pgcrypto`, 4 sequential PostgreSQL sequences (`PS/YY/R1000001+`, `SR/YY/R1000001+`, `REG-C100001+`, `SR-REG-100001+`), and all 15 relational tables (`certificates` with UUID primary key plus `certificate_versions`, `reserved_certificate_numbers`, `reserved_scrapping_numbers`, `vehicle_registration_registry`, `idempotency_keys`, `admins`, `auth_sessions`, `auth_rate_limits`, `settings`, `audit_logs`, `database_backups`, `database_backup_chunks`, `drive_sync_logs`, `system_errors`).
+   - Enables and forces **Row Level Security (RLS)** on every table and revokes all access from `PUBLIC`, `anon`, and `authenticated` (default-deny). Only `service_role` on the backend can read or write.
+   - Installs 6 atomic `SECURITY DEFINER` RPC functions (`peek_next_certificate_numbers`, `allocate_next_certificate_numbers`, `create_credentials_if_absent`, `create_certificate_atomic`, `permanently_delete_certificate_tx`, `restore_backup_atomic`).
+4. Go to **Project Settings -> API** and copy:
+   - **Project URL** (`https://<project-ref>.supabase.co`) -> `SUPABASE_URL`
+   - **service_role / secret key** -> `SUPABASE_SERVICE_ROLE_KEY`
 
-Required collections (created automatically as fresh empty collections on first write):
-- `certificates`
-- `reserved_certificate_numbers`
-- `reserved_scrapping_numbers`
-- `settings`
-- `admins`
-- `audit_logs`
-- `idempotency_keys`
-- `database_backups` (lightweight metadata snapshots)
-- `database_backup_chunks` (gzip-compressed backup chunks kept safely below Firestore's 1 MiB document limit)
-- `system_errors`
-- `drive_sync_logs`
+> **CRITICAL SECURITY RULE:** Never expose `SUPABASE_SERVICE_ROLE_KEY` in frontend code, `VITE_*` variables, browser storage, public API responses, logs, screenshots, or Git commits. It must be configured strictly as a server-only environment variable.
 
 ---
 
-## 2. Verify Read-Only Firestore Connection Before Deploying (Zero Writes)
+## 2. Verify Read-Only Supabase Connection Before Deploying (Zero Writes)
 
-Before deploying to Vercel, you can test your Service Account credentials against your new Firestore database without creating or modifying any records:
+Before deploying to production, verify connectivity, RLS schema readiness, and that the database starts completely empty without writing any records:
 
 ```bash
-FIREBASE_PROJECT_ID="crm-certificates" \
-FIREBASE_DATABASE_ID="(default)" \
-FIREBASE_CLIENT_EMAIL="your-service-account@crm-certificates.iam.gserviceaccount.com" \
-FIREBASE_PRIVATE_KEY="-----BEGIN ...-----" \
-npm run test:firestore
+SUPABASE_URL="https://<project-ref>.supabase.co" \
+SUPABASE_SERVICE_ROLE_KEY="<your-server-only-service-role-key>" \
+SUPABASE_DB_SCHEMA="public" \
+REQUIRE_SUPABASE="true" \
+npm run test:supabase
 ```
-
-This strictly read-only check verifies OAuth2 JWT token exchange, IAM `roles/datastore.user` read access, and confirms all collections start at `0` documents.
 
 ---
 
-## 3. Push to a New GitHub Repository
-
-Create a **new** repository (for example, `parivahan-certificate-fresh`) without overwriting your existing repository:
+## 3. Run Local Security, Integrity & Build Checks
 
 ```bash
 npm run scan:predeploy
 npm run lint
 npm run build
 npm run test:security
-
-git init
-git add .
-git commit -m "Initial fresh Parivahan Scrappers certificate management system"
-git branch -M main
-git remote add origin https://github.com/<your-username>/parivahan-certificate-fresh.git
-git push -u origin main
+npx tsx scripts/audit-integrity-tests.ts
 ```
 
 ---
 
-## 4. Configure Vercel Production Environment Variables
+## 4. Configure Production Environment Variables
 
-Create a **new Vercel project** connected to `parivahan-certificate-fresh`, then add the following environment variables in **Vercel -> Project Settings -> Environment Variables** (Production & Preview):
+Add the following **server-side** environment variables in your hosting platform (e.g., Vercel, Cloud Run, or self-hosted Node.js):
 
 | Variable | Description |
 | --- | --- |
-| `FIREBASE_PROJECT_ID` | Your new Firebase / Google Cloud project ID (e.g. `crm-certificates`) |
-| `FIREBASE_DATABASE_ID` | `(default)` (required on Firebase Spark Free plan) |
-| `FIREBASE_CLIENT_EMAIL` | Service account email (`...@crm-certificates.iam.gserviceaccount.com`) |
-| `FIREBASE_PRIVATE_KEY` | Service account PEM private key (keep `\n` newlines intact) |
+| `SUPABASE_URL` | Your new Supabase project HTTPS URL (`https://<project-ref>.supabase.co`) |
+| `SUPABASE_SERVICE_ROLE_KEY` | **Server-only** Supabase `service_role` (or `sb_secret_...`) key. Never prefix with `VITE_`. |
+| `SUPABASE_DB_SCHEMA` | PostgreSQL schema name (defaults to `public`) |
+| `REQUIRE_SUPABASE` | Set to `true` in production and staging to fail closed if Supabase credentials are missing |
 | `ADMIN_USERNAME` | Certificate Maker login username (set to `pscrappers`) |
 | `ADMIN_PASSWORD` | Private Maker password (plain or salted `scrypt$...` hash via `npm run hash:password`) |
 | `MAIN_ADMIN_PASSWORD` | Separate Main Core Admin unlock password (plain or salted `scrypt$...` hash) |
 | `ADMIN_PROTECTED_PASSWORD` | Separate password for protected edits, cancellations, and restores (or `scrypt$...` hash) |
 | `ADMIN_DELETE_PASSWORD` | Separate password for protected soft/permanent deletion (or `scrypt$...` hash) |
 | `ADMIN_SESSION_SECRET` | High-entropy random 64-char hex string (`openssl rand -hex 32`) |
-| `CRON_SECRET` | Random secret authorizing Vercel daily backup cron (`/api/cron/backup`) |
-| `PUBLIC_APP_URL` | Your new production URL (e.g. `https://parivahan-fresh.vercel.app`) |
-| `SCRAP_ROUTE_PIN` | Private server-side PIN required to unlock Scrap Route certificate issuance (plain or salted `scrypt$...` hash via `npm run hash:password`) |
-| `GOOGLE_DRIVE_FOLDER_ID` | *(Optional)* Dedicated new Google Drive folder ID for background PDF/JSON archival |
-| `GOOGLE_DRIVE_CLIENT_EMAIL` | *(Optional)* Service account email with access to the new Drive folder |
+| `CRON_SECRET` | Random secret authorizing daily backup cron (`/api/cron/backup`) |
+| `PUBLIC_APP_URL` | Your production HTTPS origin URL used in generated QR verification links |
+| `SCRAP_ROUTE_PIN` | Private server-side PIN required to unlock Scrap Route certificate issuance (plain or salted `scrypt$...` hash) |
+| `GOOGLE_DRIVE_FOLDER_ID` | *(Optional)* Dedicated Google Drive folder ID for background PDF/JSON archival |
+| `GOOGLE_DRIVE_CLIENT_EMAIL` | *(Optional)* Service account email with access to the Drive folder |
 | `GOOGLE_DRIVE_PRIVATE_KEY` | *(Optional)* Service account private key for Drive sync |
 
-> **Security Tip**: Run `npm run hash:password` locally to pre-hash `ADMIN_PASSWORD`, `MAIN_ADMIN_PASSWORD`, `ADMIN_PROTECTED_PASSWORD`, and `ADMIN_DELETE_PASSWORD` with salted `scrypt` before pasting them into Vercel. Note that once Firestore `admins/primary_credentials` exists, Firestore is the **single authoritative source** for Maker, Main Core Admin, and Protected Action passwords (subsequent edits to `ADMIN_PASSWORD` / `MAIN_ADMIN_PASSWORD` in Vercel are ignored; rotate credentials via **Main Core Admin -> Settings -> Password Rotation** or locally via `npm run recover:auth`). By contrast, `SCRAP_ROUTE_PIN` is read directly from **Vercel -> Project Settings -> Environment Variables (Production)** on every deployment — after adding or updating `SCRAP_ROUTE_PIN`, trigger a fresh Production redeploy.
+> **Security Tip:** Run `npm run hash:password` locally to pre-hash passwords with salted `scrypt` before configuring environment variables. Once `admins` (`id = 'primary_credentials'`) exists in Supabase PostgreSQL, the database is the single authoritative source for Maker, Main Core Admin, and Protected Action passwords (subsequent edits to `ADMIN_PASSWORD` / `MAIN_ADMIN_PASSWORD` are ignored; rotate via **Main Core Admin -> Settings -> Password Rotation** or `npm run recover:auth`). `SCRAP_ROUTE_PIN` is read from server environment variables on every deployment.
 
 ---
 
-## 5. Spark Free Plan Quota Notes & Production Safety Guard
+## 5. Production Fail-Closed Safety Guard
 
-The backend uses indexed `:runQuery` requests for Maker recent certificates and logs, `:runAggregationQuery` (`COUNT`) for reserved-number counts, and metadata-only `database_backups` with gzip-compressed chunks in `database_backup_chunks` so daily usage stays well within Firebase Spark's free tier (50,000 reads/day, 20,000 writes/day, 1 GiB storage, 10 GiB/month egress).
+When `REQUIRE_SUPABASE=true`, `NODE_ENV=production`, `VERCEL=1`, or a non-dev Cloud Run service is active, the backend **strictly refuses to fall back to in-memory storage** if `SUPABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` is missing, returning HTTP `503` (`supabase_unconfigured`).
 
-When deployed on Vercel (`VERCEL=1`), the backend **strictly refuses to fall back to ephemeral in-memory storage** if `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, or `FIREBASE_PRIVATE_KEY` are missing. Configure those variables first, then redeploy and verify:
-- `GET /api/health` returns `"storageMode": "firestore"` and `"firestoreConnected": true`
+After configuring your fresh Supabase project and restarting/deploying, verify:
+- `GET /api/health` returns `"storageMode": "supabase"` and `"databaseConnected": true`
 - Total certificates starts at `0`
 - Maker login opens the Make Certificate form with latest-5 visibility only
 - Main Core Admin unlock opens the full registry
-- Public `/verify?certificateNumber=...` works without login
+- Public `/verify?certificateNumber=...` works without login and masks sensitive PII

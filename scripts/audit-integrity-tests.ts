@@ -9,11 +9,11 @@ import {
 } from '../src/server/crypto.ts';
 import { runReadOnlyIntegrityAudit } from '../src/server/integrity.ts';
 import {
-  FirestoreRestStore,
   StagingMemoryStore,
+  SupabaseStore,
   getStore,
   resetStoreForTesting,
-  sanitizeUpstreamError,
+  sanitizeSupabaseError,
 } from '../src/server/store.ts';
 import {
   assertAuthoritativeCertificateRecord,
@@ -114,12 +114,16 @@ async function runAuditIntegrityTests(): Promise<void> {
     const seenQrTokens = new Set<string>();
     const issuedCerts: CertificateRecord[] = [];
 
+    const uuidV4Re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     for (let i = 0; i < batch100.length; i++) {
       const res = batch100[i];
       assert.equal(res.status, 201, `Request ${i + 1} failed with ${res.status}: ${JSON.stringify(res.json)}`);
       assert.equal(res.json.verifiedReadBack, true);
       const cert = res.json.certificate as unknown as CertificateRecord;
       assert.equal(cert.hashVersion, 2, 'New certificates must use canonical hashVersion 2');
+      assert.match(cert.id, uuidV4Re, 'New certificate ID must be a valid UUID v4 for PostgreSQL PK');
+      assert.match(cert.certificateNumber, /^PS\/26\/R1000\d{3}$/, 'Expected sequential PS/26/R1000xxx numbering');
+      assert.match(cert.scrappingRegNumber, /^REG-C100\d{3}$/, 'Expected sequential REG-C100xxx numbering');
       assert.equal(seenIds.has(cert.id), false, 'Duplicate internal ID');
       assert.equal(seenCertNos.has(cert.certificateNumber), false, 'Duplicate certificate number');
       assert.equal(seenRegNos.has(cert.scrappingRegNumber), false, 'Duplicate scrapping registration number');
@@ -145,7 +149,10 @@ async function runAuditIntegrityTests(): Promise<void> {
       seenQrTokens.add(cert.qrToken);
       issuedCerts.push(cert);
     }
-    console.log('✓ 1. 100/100 simultaneous issuance requests: unique IDs, cert numbers, reg numbers, QR tokens & zero cross-customer leakage');
+    const sortedCertNos = [...seenCertNos].sort();
+    assert.equal(sortedCertNos[0], 'PS/26/R1000001');
+    assert.equal(sortedCertNos[99], 'PS/26/R1000100');
+    console.log('✓ 1. 100/100 simultaneous issuance requests: unique UUIDs, sequential cert/reg numbers, QR tokens & zero cross-customer leakage');
 
     // TEST 5: Idempotent retry returns exact same certificate; reusing key with DIFFERENT customer payload is blocked (409)
     const retrySame = await req('/api/certificates', {
@@ -314,24 +321,37 @@ async function runAuditIntegrityTests(): Promise<void> {
     assert.equal((restored.json.certificate as Record<string, unknown>).status, 'ACTIVE');
     console.log('✓ 7. Edit, cancel, archive, and restore with v2 hash & post-write read-back verified');
 
-    // TEST 14: Cloud Run production guard fails closed (never falls back to StagingMemoryStore)
+    // TEST 14: Production & REQUIRE_SUPABASE=true guard fails closed (never falls back to StagingMemoryStore)
     const savedNodeEnv = process.env.NODE_ENV;
     const savedKService = process.env.K_SERVICE;
     const savedVercel = process.env.VERCEL;
-    const savedReqFs = process.env.REQUIRE_FIRESTORE;
+    const savedReqSb = process.env.REQUIRE_SUPABASE;
+    const savedSbUrl = process.env.SUPABASE_URL;
+    const savedSbKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
     try {
+      delete process.env.SUPABASE_URL;
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
       process.env.NODE_ENV = 'production';
-      process.env.K_SERVICE = 'scraproot-prod';
+      process.env.K_SERVICE = 'parivahan-prod';
       delete process.env.VERCEL;
-      delete process.env.REQUIRE_FIRESTORE;
+      delete process.env.REQUIRE_SUPABASE;
       resetStoreForTesting();
       const prodStore = getStore();
       assert.equal(
         prodStore.mode,
-        'firestore_unconfigured',
-        'Production Cloud Run without FIREBASE_* env vars must refuse StagingMemoryStore fallback'
+        'supabase_unconfigured',
+        'Production without SUPABASE_* env vars must refuse StagingMemoryStore fallback'
       );
-      await assert.rejects(() => prodStore.getAllCertificates(), /Production Firestore.*not configured/i);
+      await assert.rejects(() => prodStore.getAllCertificates(), /Production Supabase PostgreSQL.*not configured/i);
+
+      process.env.NODE_ENV = 'development';
+      process.env.REQUIRE_SUPABASE = 'true';
+      resetStoreForTesting();
+      assert.equal(
+        getStore().mode,
+        'supabase_unconfigured',
+        'REQUIRE_SUPABASE=true without credentials must fail closed'
+      );
     } finally {
       if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = savedNodeEnv;
@@ -339,15 +359,19 @@ async function runAuditIntegrityTests(): Promise<void> {
       else process.env.K_SERVICE = savedKService;
       if (savedVercel === undefined) delete process.env.VERCEL;
       else process.env.VERCEL = savedVercel;
-      if (savedReqFs === undefined) delete process.env.REQUIRE_FIRESTORE;
-      else process.env.REQUIRE_FIRESTORE = savedReqFs;
+      if (savedReqSb === undefined) delete process.env.REQUIRE_SUPABASE;
+      else process.env.REQUIRE_SUPABASE = savedReqSb;
+      if (savedSbUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = savedSbUrl;
+      if (savedSbKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = savedSbKey;
       resetStoreForTesting();
     }
-    console.log('✓ 8. Cloud Run production fail-closed guard (no silent StagingMemoryStore fallback) verified');
+    console.log('✓ 8. Production & REQUIRE_SUPABASE=true fail-closed guard (no silent StagingMemoryStore fallback) verified');
 
-    // TEST 15: Firestore REST 503 outage & 429 quota exhaustion via local mock HTTP server
-    await runFirestoreOutageAndQuotaTests();
-    console.log('✓ 9. Simulated Firestore 503 outage & 429 quota exhaustion fail safely with zero partial records');
+    // TEST 15: Supabase PostgREST/RPC 503 outage, 429 quota & 401/403 RLS unauthorized failures
+    await runSupabaseOutageAndQuotaTests();
+    console.log('✓ 9. Simulated Supabase 503 outage, 429 quota & 401/403 RLS errors fail safely with zero partial records');
 
     // TEST 16: PDF text sanitization prevents black boxes / broken glyphs on special chars
     assert.equal(sanitizePdfText('Fee: ₹1,500 — “Verified”\u200B\x00\uFEFF'), 'Fee: Rs. 1,500 - "Verified"');
@@ -355,9 +379,9 @@ async function runAuditIntegrityTests(): Promise<void> {
     assert.equal(sanitizePdfText('DL 01 AB 1234'), 'DL 01 AB 1234');
     console.log('✓ 10. PDF text sanitization (currency, smart quotes, dashes, zero-width & control chars) verified');
 
-    // TEST 17: FirestoreRestStore token dedup, 503 GET retry, 401 token refresh, no blind commit retry & error redaction
-    await runFirestoreResilienceTests();
-    console.log('✓ 11. FirestoreRestStore token dedup, 401 refresh, safe GET retry, non-retried commit & error redaction verified');
+    // TEST 17: SupabaseStore URL/schema validation, UUID guard, service_role header, sequential RPC & secret redaction
+    await runSupabaseResilienceTests();
+    console.log('✓ 11. SupabaseStore validation, UUID guard, service_role header, atomic RPC mapping & secret redaction verified');
 
     // TEST 18: Public GET /api/verify per-IP rate limiting (returns 429 with Retry-After, no PII leak)
     const rlIp = '198.51.100.77';
@@ -391,55 +415,45 @@ async function runAuditIntegrityTests(): Promise<void> {
   }
 }
 
-async function runFirestoreOutageAndQuotaTests(): Promise<void> {
-  const { privateKey } = crypto.generateKeyPairSync('rsa', {
-    modulusLength: 2048,
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-  });
-
-  let simulatedStatus: 503 | 429 = 503;
+async function runSupabaseOutageAndQuotaTests(): Promise<void> {
+  let simulatedStatus: 503 | 429 | 401 | 403 = 503;
   const mockServer = http.createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
-    if (url.pathname === '/oauth2/token' && req.method === 'POST') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ access_token: 'mock-token', expires_in: 3600 }));
-      return;
-    }
-    if (url.pathname.includes(':commit')) {
+    if (url.pathname.includes('/rpc/create_certificate_atomic')) {
       res.writeHead(simulatedStatus, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
-          error: {
-            code: simulatedStatus,
-            status: simulatedStatus === 429 ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE',
-            message: simulatedStatus === 429 ? 'Quota exceeded' : 'Service unavailable',
-          },
+          code: String(simulatedStatus),
+          message:
+            simulatedStatus === 429
+              ? 'Quota exceeded'
+              : simulatedStatus === 401
+                ? 'Invalid API key'
+                : simulatedStatus === 403
+                  ? 'permission denied by RLS policy'
+                  : 'Service unavailable',
         })
       );
       return;
     }
     res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not found' }));
+    res.end(JSON.stringify({ message: 'Not found' }));
   });
 
   await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
   const addr = mockServer.address();
-  if (!addr || typeof addr === 'string') throw new Error('Failed to bind mock Firestore outage server');
+  if (!addr || typeof addr === 'string') throw new Error('Failed to bind mock Supabase outage server');
   const origin = `http://127.0.0.1:${addr.port}`;
 
   try {
-    const store = new FirestoreRestStore({
-      projectId: 'mock-audit-proj',
-      databaseId: '(default)',
-      clientEmail: 'sa@mock-audit-proj.iam.gserviceaccount.com',
-      privateKey,
-      apiOrigin: origin,
-      tokenUrl: `${origin}/oauth2/token`,
+    const store = new SupabaseStore({
+      url: origin,
+      serviceRoleKey: 'mock_service_role_key_test_only',
+      schema: 'public',
     });
 
     const baseCert: CertificateRecord = {
-      id: 'cert_outage_1',
+      id: crypto.randomUUID(),
       brand: 'parivahan',
       certificateNumber: 'PS/26/R8888881',
       scrappingRegNumber: 'REG-C888881',
@@ -474,184 +488,228 @@ async function runFirestoreOutageAndQuotaTests(): Promise<void> {
       driveSyncStatus: 'NOT_CONFIGURED',
     };
 
-    simulatedStatus = 503;
-    await assert.rejects(
-      () =>
-        store.createCertificateAtomic({
-          certificate: baseCert,
-          idempotencyKey: 'outage_key_503',
-          requestFingerprint: 'fp_503',
-          auditLog: {
-            id: 'aud_503',
-            timestamp: baseCert.createdAt,
-            actor: 'audit_maker',
-            actorRole: 'maker',
-            action: 'CERTIFICATE_CREATED',
-          },
-        }),
-      /503|UNAVAILABLE/i
-    );
-
-    simulatedStatus = 429;
-    await assert.rejects(
-      () =>
-        store.createCertificateAtomic({
-          certificate: { ...baseCert, id: 'cert_quota_1' },
-          idempotencyKey: 'quota_key_429',
-          requestFingerprint: 'fp_429',
-          auditLog: {
-            id: 'aud_429',
-            timestamp: baseCert.createdAt,
-            actor: 'audit_maker',
-            actorRole: 'maker',
-            action: 'CERTIFICATE_CREATED',
-          },
-        }),
-      /429|RESOURCE_EXHAUSTED/i
-    );
+    for (const [code, regex] of [
+      [503, /503|unavailable/i],
+      [429, /429|quota/i],
+      [401, /401|invalid api key/i],
+      [403, /403|permission denied|RLS/i],
+    ] as const) {
+      simulatedStatus = code;
+      await assert.rejects(
+        () =>
+          store.createCertificateAtomic({
+            certificate: { ...baseCert, id: crypto.randomUUID() },
+            idempotencyKey: `outage_key_${code}`,
+            requestFingerprint: `fp_${code}`,
+            auditLog: {
+              id: `aud_${code}`,
+              timestamp: baseCert.createdAt,
+              actor: 'audit_maker',
+              actorRole: 'maker',
+              action: 'CERTIFICATE_CREATED',
+            },
+          }),
+        regex
+      );
+    }
   } finally {
     await new Promise<void>((resolve) => mockServer.close(() => resolve()));
   }
 }
 
-async function runFirestoreResilienceTests(): Promise<void> {
-  // 1. Secret redaction check (construct synthetic markers dynamically so source scanners stay clean)
+async function runSupabaseResilienceTests(): Promise<void> {
+  // 1. Secret redaction check
   const fakePem = ['-----BEGIN ', 'PRIVATE KEY-----\nTEST_PLACEHOLDER_BODY\n-----END ', 'PRIVATE KEY-----'].join('');
   const fakeBearer = ['ya29.', 'abc123token'].join('');
   const fakeJwt = ['eyJhbGciOiJSUzI1NiJ9', 'eyJzdWIiOiIxIn0', 'sig'].join('.');
-  const redacted = sanitizeUpstreamError(`Failed Bearer ${fakeBearer} ${fakePem} ${fakeJwt}`);
+  const fakeSbSecret = ['sb_secret_', 'mock9999999999999999'].join('');
+  const redacted = sanitizeSupabaseError(
+    `Failed Bearer ${fakeBearer} apikey=secret123 ${fakePem} ${fakeJwt} ${fakeSbSecret}`
+  );
   assert.ok(!redacted.includes(fakeBearer));
+  assert.ok(!redacted.includes('secret123'));
   assert.ok(!redacted.includes('TEST_PLACEHOLDER_BODY'));
   assert.ok(!redacted.includes('eyJhbGciOiJSUzI1NiJ9'));
-  assert.ok(redacted.includes('[REDACTED_PRIVATE_KEY]'));
+  assert.ok(!redacted.includes(fakeSbSecret));
+  assert.ok(redacted.includes('[REDACTED_KEY]'));
   assert.ok(redacted.includes('[REDACTED_JWT]'));
+  assert.ok(redacted.includes('[REDACTED_SECRET]'));
 
-  const { privateKey } = crypto.generateKeyPairSync('rsa', {
-    modulusLength: 2048,
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-  });
+  // 2. Reject non-HTTPS remote URLs and invalid schema names
+  assert.throws(
+    () =>
+      new SupabaseStore({
+        url: 'http://example-remote.supabase.co',
+        serviceRoleKey: 'sb_secret_test',
+      }),
+    /HTTPS/i
+  );
+  assert.throws(
+    () =>
+      new SupabaseStore({
+        url: 'https://example-remote.supabase.co',
+        serviceRoleKey: 'sb_secret_test',
+        schema: 'public; DROP TABLE certificates;--',
+      }),
+    /identifier/i
+  );
 
-  let tokenCalls = 0;
-  let getCalls = 0;
-  let commitCalls = 0;
-  let force401Once = false;
-  let force503Once = true;
+  let certSeq = 1000000;
+  let regSeq = 100000;
+  let seenServiceKeyHeader = false;
+  let rpcGetCalls = 0;
 
   const mockServer = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
-    if (url.pathname === '/oauth2/token' && req.method === 'POST') {
-      tokenCalls++;
-      // Small delay so concurrent cold-start calls overlap and prove deduplication
-      await new Promise((r) => setTimeout(r, 40));
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ access_token: `tok_${tokenCalls}`, expires_in: 3600 }));
-      return;
+    if (req.headers.apikey === 'mock_unit_test_key_0001') {
+      seenServiceKeyHeader = true;
     }
-    if (url.pathname.includes(':commit')) {
-      commitCalls++;
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE', message: 'Backend down' } }));
-      return;
-    }
-    if (req.method === 'GET' && url.pathname.includes('/certificates/cert_resilience')) {
-      getCalls++;
-      if (force401Once) {
-        force401Once = false;
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Token expired' }));
-        return;
-      }
-      if (force503Once) {
-        force503Once = false;
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Transient hiccup' }));
-        return;
-      }
+
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+
+    if (url.pathname.includes('/rpc/peek_next_certificate_numbers')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
-          fields: {
-            id: { stringValue: 'cert_resilience' },
-            certificateNumber: { stringValue: 'PS/26/R7777771' },
-          },
+          brand: body.p_brand || 'parivahan',
+          certificateNumber: `PS/${body.p_issue_year_short}/R${certSeq + 1}`,
+          scrappingRegNumber: `REG-C${regSeq + 1}`,
+          issueYearShort: body.p_issue_year_short,
         })
       );
       return;
     }
+
+    if (url.pathname.includes('/rpc/allocate_next_certificate_numbers')) {
+      certSeq += 1;
+      regSeq += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          brand: body.p_brand || 'parivahan',
+          certificateNumber: `PS/${body.p_issue_year_short}/R${certSeq}`,
+          scrappingRegNumber: `REG-C${regSeq}`,
+          issueYearShort: body.p_issue_year_short,
+        })
+      );
+      return;
+    }
+
+    if (url.pathname.includes('/rpc/create_certificate_atomic')) {
+      const idempKey = String(body.p_idempotency_key || '');
+      if (idempKey === 'dup_key') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'P0001', message: 'IDEMPOTENCY_PAYLOAD_MISMATCH' }));
+        return;
+      }
+      if (idempKey === 'collision_key') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: '23505', message: 'NUMBER_COLLISION' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (url.pathname.includes('/rest/v1/certificates')) {
+      rpcGetCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(null));
+      return;
+    }
+
     res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not found' }));
+    res.end(JSON.stringify({ message: 'Not found' }));
   });
 
   await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
   const addr = mockServer.address();
-  if (!addr || typeof addr === 'string') throw new Error('Failed to bind mock resilience server');
+  if (!addr || typeof addr === 'string') throw new Error('Failed to bind mock Supabase resilience server');
   const origin = `http://127.0.0.1:${addr.port}`;
 
   try {
-    const store = new FirestoreRestStore({
-      projectId: 'mock-resilience-proj',
-      databaseId: '(default)',
-      clientEmail: 'sa@mock-resilience-proj.iam.gserviceaccount.com',
-      privateKey,
-      apiOrigin: origin,
-      tokenUrl: `${origin}/oauth2/token`,
-      maxReadRetries: 2,
+    const store = new SupabaseStore({
+      url: origin,
+      serviceRoleKey: 'mock_unit_test_key_0001',
+      schema: 'public',
     });
 
-    // 2. Concurrent cold-start calls share 1 OAuth token request; transient 503 GET retries to 200
-    const results = await Promise.all([
-      store.getCertificateById('cert_resilience'),
-      store.getCertificateById('cert_resilience'),
-      store.getCertificateById('cert_resilience'),
-    ]);
-    assert.equal(tokenCalls, 1, 'Expected concurrent cold-start calls to share a single OAuth2 token fetch');
-    assert.ok(getCalls >= 4, 'Expected transient 503 GET to retry automatically');
-    for (const r of results) {
-      assert.equal(r?.certificateNumber, 'PS/26/R7777771');
-    }
+    // Non-UUID ID returns null cleanly without hitting PostgREST (avoids PG 22P02)
+    assert.equal(await store.getCertificateById('not-a-uuid'), null);
+    assert.equal(rpcGetCalls, 0);
 
-    // 3. HTTP 401 refreshes cached token once and retries cleanly
-    force401Once = true;
-    const afterRefresh = await store.getCertificateById('cert_resilience');
-    assert.equal(afterRefresh?.certificateNumber, 'PS/26/R7777771');
-    assert.equal(tokenCalls, 2, 'Expected HTTP 401 to trigger a single token refresh');
+    // Peek is read-only; allocate increments sequentially
+    const peek1 = await store.peekNextCandidateNumbers('26', 'parivahan');
+    const peek2 = await store.peekNextCandidateNumbers('26', 'parivahan');
+    assert.equal(peek1.certificateNumber, 'PS/26/R1000001');
+    assert.equal(peek2.certificateNumber, 'PS/26/R1000001');
+    const alloc1 = await store.allocateNextCertificateNumbers('26', 'parivahan');
+    const alloc2 = await store.allocateNextCertificateNumbers('26', 'parivahan');
+    assert.equal(alloc1.certificateNumber, 'PS/26/R1000001');
+    assert.equal(alloc2.certificateNumber, 'PS/26/R1000002');
+    assert.equal(seenServiceKeyHeader, true);
 
-    // 4. Non-idempotent :commit MUST NOT blindly retry on 503
-    await assert.rejects(() =>
-      store.appendCertificateVersion({
-        id: 'ver_1',
-        certificateId: 'cert_resilience',
-        certificateNumber: 'PS/26/R7777771',
-        brand: 'parivahan',
-        version: 1,
-        recordedAt: '2026-12-20T00:00:00.000Z',
-        actor: 'maker',
-        actorRole: 'maker',
-        event: 'ISSUED',
-        reason: 'test',
-        changedFields: [],
-        canonicalHash: 'abc',
-        data: {
-          ownerName: 'Test',
-          ownerAddress: '',
-          idProofType: '',
-          idProofNumber: '',
-          vehicleRegNumber: 'DL01AB1234',
-          make: 'Hero',
-          model: 'Splendor',
-          manufactureYear: 2015,
-          chassisNumber: 'CH123',
-          engineNumber: 'EN123',
-          issueDate: '2026-12-20',
-          handoverDate: '2026-12-20',
-          facilityName: 'Parivahan',
-          facilityAddress: '',
-          remarks: '',
-        },
-      })
+    // Error code mapping from PostgreSQL RPC
+    const dummyCert = {
+      id: crypto.randomUUID(),
+      brand: 'parivahan' as const,
+      certificateNumber: 'PS/26/R1000002',
+      scrappingRegNumber: 'REG-C100002',
+      status: 'ACTIVE' as const,
+      version: 1,
+      issueDate: '2026-12-20',
+      handoverDate: '2026-12-19',
+      ownerName: 'RPC Test',
+      ownerAddress: '',
+      idProofType: '' as const,
+      idProofNumber: '',
+      vehicleRegNumber: 'DL01AB1234',
+      normalizedVehicleRegNumber: 'DL01AB1234',
+      make: 'Hero',
+      model: 'Splendor',
+      manufactureYear: 2015,
+      chassisNumber: 'CH123456',
+      engineNumber: 'EN123456',
+      unhideChassisEngine: false,
+      facilityName: 'Parivahan',
+      facilityRvsfCode: 'RVSF-1',
+      facilityAddress: '',
+      remarks: '',
+      qrToken: 'tok_rpc',
+      hashVersion: 2 as const,
+      canonicalHash: 'abc',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      createdBy: 'maker',
+      createdByRole: 'maker' as const,
+      versionHistory: [],
+      driveSyncStatus: 'NOT_CONFIGURED' as const,
+    };
+
+    await assert.rejects(
+      () =>
+        store.createCertificateAtomic({
+          certificate: dummyCert,
+          idempotencyKey: 'dup_key',
+          requestFingerprint: 'fp',
+          auditLog: { id: 'a1', timestamp: dummyCert.createdAt, actor: 'm', actorRole: 'maker', action: 'CERTIFICATE_CREATED' },
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH'
     );
-    assert.equal(commitCalls, 1, 'Expected mutating :commit NOT to blindly retry on 503');
+    await assert.rejects(
+      () =>
+        store.createCertificateAtomic({
+          certificate: dummyCert,
+          idempotencyKey: 'collision_key',
+          requestFingerprint: 'fp',
+          auditLog: { id: 'a2', timestamp: dummyCert.createdAt, actor: 'm', actorRole: 'maker', action: 'CERTIFICATE_CREATED' },
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'NUMBER_COLLISION'
+    );
   } finally {
     await new Promise<void>((resolve) => mockServer.close(() => resolve()));
   }

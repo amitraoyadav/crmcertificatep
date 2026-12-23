@@ -169,7 +169,7 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
         )}
 
         {loading && !hasLoadedOnce ? (
-          <div className="p-8 text-center text-sm text-slate-500">Synchronizing recent certificates from Firestore...</div>
+          <div className="p-8 text-center text-sm text-slate-500">Synchronizing recent certificates from Supabase PostgreSQL...</div>
         ) : certificates.length === 0 && syncError ? (
           <div className="p-10 text-center">
             <p className="font-semibold text-sm text-red-800">
@@ -188,7 +188,7 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
             <p className="font-medium text-sm text-slate-900">No Active Certificates Yet</p>
             <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
               Complete the form above to issue a vehicle scrapping certificate. Every issued record
-              is permanently persisted in Firestore.
+              is permanently persisted in Supabase PostgreSQL.
             </p>
           </div>
         ) : (
@@ -469,7 +469,7 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
               <p className="text-sm text-slate-700 leading-relaxed">
                 Archiving removes this certificate from active Maker views and public QR
                 verification without deleting any database data. The complete record and version
-                history remain preserved in Firestore, its certificate number remains permanently
+                history remain preserved in Supabase PostgreSQL, its certificate number remains permanently
                 reserved, and Main Core Admin can restore it at any time.
               </p>
 

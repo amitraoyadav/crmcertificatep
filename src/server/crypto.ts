@@ -5,7 +5,7 @@ import { maskVehicleIdNumber } from '../shared/vehicleData.ts';
 const SCRYPT_KEYLEN = 64;
 const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 };
 
-// Ephemeral fallback ONLY for local staging without ADMIN_SESSION_SECRET or FIREBASE_PRIVATE_KEY
+// Ephemeral fallback ONLY for local staging without ADMIN_SESSION_SECRET or SUPABASE_SERVICE_ROLE_KEY
 const ephemeralFallbackSecret = crypto.randomBytes(32).toString('hex');
 
 function stripWrappingQuotes(value: string | undefined): string {
@@ -21,13 +21,11 @@ function stripWrappingQuotes(value: string | undefined): string {
 }
 
 /**
- * Derives a consistent 256-bit HMAC session signing key across ALL Vercel serverless instances:
+ * Derives a consistent 256-bit HMAC session signing key across ALL server instances:
  * 1. Primary: `ADMIN_SESSION_SECRET` (>= 16 chars).
- * 2. Production serverless fallback: deterministic HMAC derived from private server-side
- *    Firebase service-account env vars (`FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`,
- *    `FIREBASE_PRIVATE_KEY`), which are identical across every serverless instance and never
- *    exposed to clients. This prevents cross-instance signature mismatches on Vercel when
- *    `ADMIN_SESSION_SECRET` is omitted.
+ * 2. Production fallback: deterministic HMAC derived from private server-side
+ *    Supabase credentials (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`), which are
+ *    identical across every server instance and never exposed to clients.
  * 3. Local dev/staging fallback: process-local random secret.
  */
 function getSessionSecret(): Buffer {
@@ -36,40 +34,42 @@ function getSessionSecret(): Buffer {
     return crypto.createHash('sha256').update(configured).digest();
   }
 
-  const fbProject = stripWrappingQuotes(process.env.FIREBASE_PROJECT_ID);
-  const fbEmail = stripWrappingQuotes(process.env.FIREBASE_CLIENT_EMAIL);
-  const fbKey = stripWrappingQuotes(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n');
-  if (fbProject && fbEmail && fbKey.length >= 64) {
+  const sbUrl = stripWrappingQuotes(process.env.SUPABASE_URL);
+  const sbKey = stripWrappingQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  if (sbUrl && sbKey.length >= 24) {
     return crypto
-      .createHmac('sha256', 'parivahan-scrappers-session-signing-v1')
-      .update(`${fbProject}|${fbEmail}|${fbKey}`)
+      .createHmac('sha256', 'parivahan-scrappers-session-signing-v2')
+      .update(`${sbUrl}|${sbKey}`)
       .digest();
   }
 
   // Session revocation on password rotation, logout, or recovery is enforced globally across
-  // all serverless instances via Firestore admins/primary_credentials.sessionVersion & auth_sessions.
+  // all instances via Supabase admins (primary_credentials.session_version) & auth_sessions.
   return crypto.createHash('sha256').update(ephemeralFallbackSecret).digest();
 }
 
 export function getSessionSecretStatus(): {
   status: 'configured' | 'missing';
-  activeFallback: 'none' | 'firebase_service_account_hmac' | 'ephemeral_dev_only';
+  activeFallback: 'none' | 'supabase_service_role_hmac' | 'ephemeral_dev_only';
 } {
   const configured = stripWrappingQuotes(process.env.ADMIN_SESSION_SECRET);
   if (configured.length >= 16) {
     return { status: 'configured', activeFallback: 'none' };
   }
-  const fbProject = stripWrappingQuotes(process.env.FIREBASE_PROJECT_ID);
-  const fbEmail = stripWrappingQuotes(process.env.FIREBASE_CLIENT_EMAIL);
-  const fbKey = stripWrappingQuotes(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n');
-  if (fbProject && fbEmail && fbKey.length >= 64) {
-    return { status: 'missing', activeFallback: 'firebase_service_account_hmac' };
+  const sbUrl = stripWrappingQuotes(process.env.SUPABASE_URL);
+  const sbKey = stripWrappingQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  if (sbUrl && sbKey.length >= 24) {
+    return { status: 'missing', activeFallback: 'supabase_service_role_hmac' };
   }
   return { status: 'missing', activeFallback: 'ephemeral_dev_only' };
 }
 
 export function generateSessionId(): string {
   return `sess_${crypto.randomBytes(24).toString('hex')}`;
+}
+
+export function generateCertificateUuid(): string {
+  return crypto.randomUUID();
 }
 
 export type PasswordHashValidationResult =
@@ -552,8 +552,8 @@ export function normalizeVehicleRegNumber(raw: string): string {
 }
 
 /**
- * Builds an immutable PDF storage reference anchored to the immutable Firestore
- * certificate ID and version number (never customer name or registration alone).
+ * Builds an immutable PDF storage reference anchored to the immutable
+ * certificate UUID and version number (never customer name or registration alone).
  */
 export function buildImmutablePdfStoragePath(
   certificateId: string,

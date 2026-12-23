@@ -13,7 +13,7 @@
     "scan:predeploy": "tsx scripts/predeploy-scan.ts",
     "audit:db": "tsx scripts/audit-database.ts",
     "test:security": "tsx scripts/verify-system.ts",
-    "test:firestore": "tsx scripts/test-firestore.ts",
+    "test:supabase": "tsx scripts/test-supabase.ts",
     "hash:password": "tsx scripts/hash-password.ts",
     "rotate:maker-password": "tsx scripts/rotate-maker-password.ts",
     "recover:auth": "tsx scripts/recover-auth.ts",
@@ -21,6 +21,7 @@
     "check:prod-config": "tsx scripts/check-production-config.ts"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/cookie-parser": "^1.4.10",
     "@types/qrcode": "^1.5.6",

@@ -134,12 +134,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [driveEnvConfigured, setDriveEnvConfigured] = useState(false);
   const [healthInfo, setHealthInfo] = useState<{
     status: string;
-    storageMode: 'firestore' | 'staging_memory' | 'firestore_unconfigured';
-    firestoreConnected: boolean;
+    storageMode: 'supabase' | 'staging_memory' | 'supabase_unconfigured';
+    databaseConnected: boolean;
     storageLatencyMs: number;
     storageMessage: string;
-    firestoreProjectId: string | null;
-    firestoreDatabaseId: string | null;
+    databaseHost: string | null;
+    databaseSchema: string | null;
     nodeVersion: string;
     uptimeSeconds: number;
     reservedCertNumbers: number;
@@ -791,7 +791,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {loadingRegistry && !hasLoadedRegistry ? (
               <div className="p-10 text-center text-sm text-slate-500">
-                Synchronizing full certificate registry from Firestore...
+                Synchronizing full certificate registry from Supabase PostgreSQL...
               </div>
             ) : certificates.length === 0 && syncError ? (
               <div className="p-12 text-center">
@@ -799,8 +799,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   SYNC ERROR — EXISTING DATABASE RECORDS HAVE BEEN PRESERVED.
                 </p>
                 <p className="text-xs text-slate-600 mt-1 max-w-md mx-auto">
-                  The registry could not be refreshed from Firestore right now. No database records
-                  have been altered or removed. Click Retry Database Sync above to reconnect.
+                  The registry could not be refreshed from Supabase PostgreSQL right now. No
+                  database records have been altered or removed. Click Retry Database Sync above to
+                  reconnect.
                 </p>
               </div>
             ) : certificates.length === 0 && hasLoadedRegistry ? (
@@ -813,7 +814,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <p className="text-xs text-slate-500 mt-1">
                   {searchQuery || statusFilter !== 'ALL'
                     ? 'Try clearing the search query or switching status filter.'
-                    : 'Issue a new certificate to begin recording permanently in Firestore.'}
+                    : 'Issue a new certificate to begin recording permanently in Supabase PostgreSQL.'}
                 </p>
               </div>
             ) : (
@@ -1302,18 +1303,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
                 <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                  <p className="text-[11px] text-slate-500">Firebase Connectivity</p>
+                  <p className="text-[11px] text-slate-500">Supabase Connectivity</p>
                   <p
                     className={`font-mono font-bold mt-1 ${
-                      configHealth.firebaseConnection.status === 'connected'
+                      configHealth.databaseConnection.status === 'connected'
                         ? 'text-[#059669]'
                         : 'text-red-700'
                     }`}
                   >
-                    {configHealth.firebaseConnection.status.toUpperCase()}
+                    {configHealth.databaseConnection.status.toUpperCase()}
                   </p>
                   <p className="text-[11px] text-slate-500 font-mono truncate mt-0.5">
-                    {configHealth.firebaseConnection.storageMode} ({configHealth.firebaseConnection.latencyMs}ms)
+                    {configHealth.databaseConnection.storageMode} ({configHealth.databaseConnection.latencyMs}ms)
                   </p>
                 </div>
                 <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
@@ -1344,8 +1345,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                   <p className="text-[11px] text-slate-500 font-mono truncate mt-0.5">
                     {configHealth.mainAdminCredentialSource.authoritativeSource ===
-                    'firestore_admins_primary_credentials'
-                      ? 'Firestore authoritative'
+                    'supabase_admins_primary_credentials'
+                      ? 'Supabase authoritative'
                       : configHealth.mainAdminCredentialSource.authoritativeSource}
                   </p>
                 </div>
@@ -1645,23 +1646,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 )}
               </div>
 
-              {/* Transparent Firebase Plan & Backup Strategy Card */}
+              {/* Transparent Supabase PostgreSQL Protection Strategy Card */}
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 text-xs text-slate-700 space-y-2">
                 <p className="font-semibold text-[#0B1F3A]">
-                  Firebase Plan Transparency &amp; Active Protection Strategy
+                  Supabase PostgreSQL Security &amp; Active Protection Strategy
                 </p>
-                <p>{integrityReport.firebasePlanNotes.activeProtectionStrategy}</p>
+                <p>{integrityReport.databasePlanNotes.activeProtectionStrategy}</p>
                 <p className="text-slate-500">
-                  Note: Google Cloud Firestore Managed Scheduled Backups and Point-in-Time Recovery
-                  (PITR) require the Firebase Blaze (pay-as-you-go) plan and are never upgraded
-                  automatically without explicit owner authorization.
+                  Row Level Security (RLS) is enabled on all tables with default-deny policies for
+                  anon/authenticated roles. Certificate numbers are allocated strictly via atomic
+                  PostgreSQL sequences on the server.
                 </p>
               </div>
             </>
           ) : (
             <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
               {loadingIntegrity
-                ? 'Running read-only Firestore integrity audit...'
+                ? 'Running read-only Supabase PostgreSQL integrity audit...'
                 : 'Click "Run Read-Only Integrity Audit" to inspect database health.'}
             </div>
           )}
@@ -1781,8 +1782,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 Verified Database Backups & Restore Dry-Run
               </h2>
               <p className="text-xs text-slate-600 mt-1 leading-relaxed wrap-safe">
-                Every backup stores a SHA-256 cryptographic checksum independently of Vercel&apos;s
-                ephemeral filesystem. Scheduled daily backups run via{' '}
+                Every backup stores a SHA-256 cryptographic checksum inside Supabase PostgreSQL
+                independently of ephemeral server filesystems. Scheduled daily backups run via{' '}
                 <code className="font-mono text-[#0B1F3A]">/api/cron/backup</code> protected by{' '}
                 <code className="font-mono text-[#0B1F3A]">CRON_SECRET</code>.
               </p>
@@ -1908,7 +1909,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Restored into an isolated ephemeral staging store without modifying any
-                    production Firestore records.
+                    production Supabase PostgreSQL records.
                   </p>
                 </div>
                 <span
@@ -2340,7 +2341,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </label>
                   </div>
                   <p className="text-xs text-slate-500">
-                    Runs asynchronously after Firestore commit so certificate issuance is never
+                    Runs asynchronously after PostgreSQL commit so certificate issuance is never
                     blocked. Service Account credentials:{' '}
                     <span className="font-semibold text-slate-700">
                       {driveEnvConfigured ? 'Configured via Environment' : 'Not Configured'}
@@ -2392,7 +2393,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <span>
                   Authoritative Auth Source:{' '}
                   <strong className="font-mono text-[#059669]">
-                    Firestore admins/primary_credentials (All Accounts)
+                    Supabase PostgreSQL admins (All Accounts)
                   </strong>
                 </span>
               </div>
@@ -2403,15 +2404,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <code className="font-mono">ADMIN_PASSWORD</code>,{' '}
                   <code className="font-mono">ADMIN_USERNAME</code>, or{' '}
                   <code className="font-mono">MAIN_ADMIN_PASSWORD</code>) are automatically ignored
-                  because Firestore <code className="font-mono">admins/primary_credentials</code> is
+                  because Supabase <code className="font-mono">admins (primary_credentials)</code> is
                   the single authoritative source of truth for authentication.
                 </div>
               )}
 
               <form onSubmit={handleRotatePasswords} className="mt-4 space-y-3.5">
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Rotate credentials directly in Firestore{' '}
-                  <code className="font-mono">admins/primary_credentials</code> using salted scrypt.
+                  Rotate credentials directly in Supabase PostgreSQL{' '}
+                  <code className="font-mono">admins</code> using salted scrypt.
                   Entering only the Maker password updates ONLY the Maker hash while keeping the
                   username (
                   <strong className="font-mono">{activeMakerUsername || 'user-pscrappers'}</strong>)
@@ -2531,14 +2532,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </span>
                       <div className="text-[11px] text-slate-500 font-mono mt-0.5">
                         {configHealth.mainAdminCredentialSource.authoritativeSource ===
-                        'firestore_admins_primary_credentials'
-                          ? 'Firestore admins/primary_credentials'
+                        'supabase_admins_primary_credentials'
+                          ? 'Supabase admins (primary_credentials)'
                           : configHealth.mainAdminCredentialSource.authoritativeSource}
                       </div>
                       {configHealth.mainAdminCredentialSource.staleEnvVarsIgnored && (
                         <div className="text-[11px] text-amber-700 mt-0.5">
-                          Vercel MAIN_ADMIN_PASSWORD / ADMIN_PROTECTED_PASSWORD env var ignored
-                          (Firestore is authoritative)
+                          Server MAIN_ADMIN_PASSWORD / ADMIN_PROTECTED_PASSWORD env var ignored
+                          (Supabase is authoritative)
                         </div>
                       )}
                     </dd>
@@ -2598,7 +2599,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       )}
                       {configHealth.scrapRoutePin.status === 'missing' && (
                         <div className="text-[11px] text-amber-700 mt-0.5">
-                          Set SCRAP_ROUTE_PIN in Vercel Production Env Vars &amp; redeploy
+                          Set SCRAP_ROUTE_PIN in server env vars &amp; redeploy
                         </div>
                       )}
                     </dd>
@@ -2640,7 +2641,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </span>
                         {configHealth.makerCredentialHealth.staleEnvVarsIgnored && (
                           <div className="text-[11px] text-amber-700 mt-0.5">
-                            Vercel ADMIN_USERNAME / ADMIN_PASSWORD env var ignored (Firestore is
+                            Server ADMIN_USERNAME / ADMIN_PASSWORD env var ignored (Supabase is
                             authoritative)
                           </div>
                         )}
@@ -2668,27 +2669,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div className="text-[11px] text-slate-500 font-mono mt-0.5">
                         {configHealth.cronBackupSecretConfigured
                           ? 'CRON_SECRET set (daily 02:00 UTC)'
-                          : 'Set CRON_SECRET in Vercel Production'}
+                          : 'Set CRON_SECRET in server env vars'}
                       </div>
                     </dd>
                   </div>
 
                   <div className="flex items-start justify-between py-2 gap-4">
-                    <dt className="text-slate-600">Firebase Connection</dt>
+                    <dt className="text-slate-600">Supabase Connection</dt>
                     <dd className="text-right">
                       <span
                         className={`font-mono font-semibold ${
-                          configHealth.firebaseConnection.status === 'connected'
+                          configHealth.databaseConnection.status === 'connected'
                             ? 'text-[#059669]'
                             : 'text-red-700'
                         }`}
                       >
-                        {configHealth.firebaseConnection.status.toUpperCase()}
+                        {configHealth.databaseConnection.status.toUpperCase()}
                       </span>
                       <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                        {configHealth.firebaseConnection.storageMode}
-                        {configHealth.firebaseConnection.projectId
-                          ? ` (${configHealth.firebaseConnection.projectId})`
+                        {configHealth.databaseConnection.storageMode}
+                        {configHealth.databaseConnection.databaseHost
+                          ? ` (${configHealth.databaseConnection.databaseHost})`
                           : ''}
                       </div>
                     </dd>
@@ -2741,22 +2742,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div className="flex justify-between py-2 border-b border-slate-100">
                     <dt className="text-slate-500">Storage Mode</dt>
                     <dd className="font-mono font-semibold text-[#0B1F3A] text-right">
-                      {healthInfo.storageMode === 'firestore'
-                        ? `Google Cloud Firestore (${healthInfo.storageLatencyMs}ms)`
-                        : healthInfo.storageMode === 'firestore_unconfigured'
-                          ? 'Awaiting Production Firestore Env Vars'
-                          : 'Dev Staging Memory (Configure FIREBASE_* in production)'}
+                      {healthInfo.storageMode === 'supabase'
+                        ? `Supabase PostgreSQL (${healthInfo.storageLatencyMs}ms)`
+                        : healthInfo.storageMode === 'supabase_unconfigured'
+                          ? 'Awaiting Production Supabase Env Vars'
+                          : 'Dev Staging Memory (Configure SUPABASE_* in production)'}
                     </dd>
                   </div>
                   <div className="flex justify-between py-2 border-b border-slate-100 gap-4">
                     <dt className="text-slate-500 shrink-0">Connection Probe</dt>
                     <dd className="text-slate-700 text-right">{healthInfo.storageMessage}</dd>
                   </div>
-                  {healthInfo.firestoreProjectId && (
+                  {healthInfo.databaseHost && (
                     <div className="flex justify-between py-2 border-b border-slate-100">
-                      <dt className="text-slate-500">Firestore Project / DB</dt>
+                      <dt className="text-slate-500">Supabase Host / Schema</dt>
                       <dd className="font-mono text-slate-800">
-                        {healthInfo.firestoreProjectId} / {healthInfo.firestoreDatabaseId}
+                        {healthInfo.databaseHost} / {healthInfo.databaseSchema || 'public'}
                       </dd>
                     </div>
                   )}
@@ -2881,7 +2882,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="p-4 sm:p-6 space-y-5 text-xs min-w-0">
               {historyLoading ? (
                 <div className="py-10 text-center text-slate-500">
-                  Loading immutable version records from Firestore...
+                  Loading immutable version records from Supabase PostgreSQL...
                 </div>
               ) : historyError ? (
                 <div className="p-4 rounded-lg bg-red-50 border border-red-200 text-red-800">

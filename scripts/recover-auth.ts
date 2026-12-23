@@ -11,8 +11,8 @@ import {
   verifyPassword,
 } from '../src/server/crypto.js';
 import {
-  FirestoreRestStore,
-  normalizePrivateKey,
+  SupabaseStore,
+  normalizeSupabaseEnvValue,
   resetStoreForTesting,
   type StoredCredentials,
 } from '../src/server/store.js';
@@ -22,15 +22,15 @@ import {
  * for Parivahan Scrappers Certificate Management System.
  *
  * Security Guarantees:
- * - Strictly local CLI authorized via private Firebase service-account credentials.
+ * - Strictly local CLI authorized via server-side Supabase service_role credentials.
  * - Does NOT expose any public HTTP password-reset endpoint.
  * - Never deletes or recreates `admins/primary_credentials` (updates only selected fields).
  * - Never modifies certificate records, reserved numbers, or existing audit history.
- * - Never prints passwords, private keys, session tokens, or scrypt hashes to stdout/stderr.
+ * - Never prints passwords, keys, session tokens, or scrypt hashes to stdout/stderr.
  * - Uses the exact same scrypt implementation (`hashPassword`, `verifyPassword`, `validateScryptHashFormat`) as login.
  * - After recovery, immediately executes real end-to-end API authentication tests
  *   (login/unlock, dashboard/settings access, RBAC check, logout, re-login, certificate count check)
- *   against the configured Firebase project.
+ *   against the configured Supabase PostgreSQL database.
  *
  * Usage:
  *   npm run recover:auth -- --inspect   (read-only diagnostics, zero writes)
@@ -103,8 +103,8 @@ function printEnvWarnings(): void {
   if (staleVars.length > 0) {
     console.log(
       `[INFO] Legacy credential env var(s) detected in shell: ${staleVars.join(', ')}.\n` +
-        '       Firestore admins/primary_credentials is the single authoritative credential source;\n' +
-        '       remove stale password env vars in Vercel after recovery to keep configuration clean.\n'
+        '       Supabase admins/primary_credentials is the single authoritative credential source;\n' +
+        '       remove stale password env vars after recovery to keep configuration clean.\n'
     );
   }
 }
@@ -230,31 +230,29 @@ async function runLiveEndToEndVerification(params: {
 
 async function main(): Promise<void> {
   const inspectOnly = process.argv.includes('--inspect');
-  const projectId = process.env.FIREBASE_PROJECT_ID?.trim() || '';
-  const databaseId = process.env.FIREBASE_DATABASE_ID?.trim() || '(default)';
-  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim() || '';
-  const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim() || '';
+  const url = normalizeSupabaseEnvValue(process.env.SUPABASE_URL);
+  const serviceRoleKey = normalizeSupabaseEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  const schema = normalizeSupabaseEnvValue(process.env.SUPABASE_DB_SCHEMA) || 'public';
 
-  if (!projectId || !clientEmail || !rawPrivateKey) {
+  if (!url || !serviceRoleKey) {
     console.error(
-      '\n[FAILED] Missing FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, or FIREBASE_PRIVATE_KEY.\n' +
-        'Export your private Firebase service-account credentials in your local terminal and re-run:\n' +
+      '\n[FAILED] Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY.\n' +
+        'Export your server-only Supabase credentials in your local terminal and re-run:\n' +
         '  npm run recover:auth -- --inspect   (read-only inspection)\n' +
         '  npm run recover:auth                (interactive recovery)\n'
     );
     process.exit(1);
   }
 
-  const store = new FirestoreRestStore({
-    projectId,
-    databaseId,
-    clientEmail,
-    privateKey: normalizePrivateKey(rawPrivateKey),
+  const store = new SupabaseStore({
+    url,
+    serviceRoleKey,
+    schema,
   });
 
   const ping = await store.ping();
   if (!ping.ok) {
-    console.error(`\n[FAILED] Firestore connectivity check failed: ${ping.message}\n`);
+    console.error(`\n[FAILED] Supabase connectivity check failed: ${ping.message}\n`);
     process.exit(1);
   }
 
@@ -263,8 +261,8 @@ async function main(): Promise<void> {
 
   console.log('\nParivahan Scrappers — Secure Local Authentication Recovery');
   console.log('==========================================================');
-  console.log(`Firebase Project       : ${projectId} (${databaseId})`);
-  console.log(`Firestore Connectivity : OK (${ping.latencyMs}ms)`);
+  console.log(`Supabase Host          : ${store.databaseHost} (${store.databaseSchema})`);
+  console.log(`Supabase Connectivity  : OK (${ping.latencyMs}ms)`);
   console.log(`Existing Certificates  : ${beforeCertCount} (preserved untouched)`);
 
   if (!existing) {
@@ -471,7 +469,7 @@ async function main(): Promise<void> {
     },
   });
 
-  // Reload from Firestore and verify persisted fields + untouched fields
+  // Reload from Supabase PostgreSQL and verify persisted fields + untouched fields
   const reloaded = await store.getCredentials();
   if (!reloaded) {
     throw new Error('Post-write check failed: admins/primary_credentials could not be reloaded.');
@@ -503,9 +501,9 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log(`\n[PASSED] Firestore admins/primary_credentials updated (${updatedFields.join(', ')}).`);
+  console.log(`\n[PASSED] Supabase admins/primary_credentials updated (${updatedFields.join(', ')}).`);
   console.log(`[PASSED] New sessionVersion: ${reloaded.sessionVersion} (prior sessions invalidated).`);
-  console.log('Running real end-to-end authentication tests against live Firebase...\n');
+  console.log('Running real end-to-end authentication tests against live Supabase PostgreSQL...\n');
 
   const e2e = await runLiveEndToEndVerification({
     makerUsername: newMakerPassword ? reloaded.makerUsername : undefined,

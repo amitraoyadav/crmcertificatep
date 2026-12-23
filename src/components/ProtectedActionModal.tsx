@@ -373,7 +373,7 @@ export const ProtectedActionModal: React.FC<ProtectedActionModalProps> = ({
           {mode === 'soft_delete' && (
             <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950">
               Archiving hides this certificate from Maker views and public QR verification while
-              preserving the full record and version history in Firestore. Main Core Admin can
+              preserving the full record and version history in Supabase PostgreSQL. Main Core Admin can
               restore archived certificates at any time. Reserved numbers are never reused.
             </div>
           )}

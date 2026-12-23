@@ -489,10 +489,10 @@ async function runTests(): Promise<void> {
     assert.notEqual(reissuedPostRestore.scrappingRegNumber, extraCert.scrappingRegNumber);
     console.log('✓ 15. End-to-end backup restore, safety backup creation & reserved-number union verified');
 
-    // 16. Isolated FirestoreRestStore Spark-Hardening & Multi-Chunk Gzip Backup/Restore Test (Local Mock HTTP)
-    await runMockFirestoreSparkTests();
+    // 16. Isolated SupabaseStore PostgREST/RPC & Multi-Chunk Gzip Backup/Restore Test (Local Mock HTTP)
+    await runMockSupabaseStoreTests();
     console.log(
-      '✓ 16. FirestoreRestStore Spark queries (:runQuery, :runAggregationQuery COUNT), PEM normalization & multi-chunk gzip backup/restore verified'
+      '✓ 16. SupabaseStore PostgREST/RPC queries, sequential allocation & multi-chunk gzip backup/restore verified'
     );
 
     // 17. Rate Limiting (429 Lockout), CSRF Protection (403) & HttpOnly/Secure/SameSite Cookie Flags
@@ -501,16 +501,16 @@ async function runTests(): Promise<void> {
       '✓ 17. Login rate limiting (429 lockout) and CSRF guard (403) verified'
     );
 
-    // 18. Firestore-Authoritative Precedence & One-Time Env Bootstrap (stale ADMIN_PASSWORD/ADMIN_USERNAME ignored once Firestore exists)
+    // 18. Supabase-Authoritative Precedence & One-Time Env Bootstrap (stale ADMIN_PASSWORD/ADMIN_USERNAME ignored once DB credentials exist)
     await runEnvManagedAuthTests();
     console.log(
-      '✓ 18. Single-source-of-truth Maker precedence (one-time env bootstrap, Firestore authoritative, stale ADMIN_PASSWORD/ADMIN_USERNAME ignored, rotation invalidates sessions) verified'
+      '✓ 18. Single-source-of-truth Maker precedence (one-time env bootstrap, DB authoritative, stale ADMIN_PASSWORD/ADMIN_USERNAME ignored, rotation invalidates sessions) verified'
     );
 
-    // 19. Vercel Production Firestore Safety Guard (VERCEL=1 refuses ephemeral memory fallback)
+    // 19. Production Supabase Safety Guard (VERCEL=1 / REQUIRE_SUPABASE=true refuses ephemeral memory fallback)
     await runProductionGuardTests();
     console.log(
-      '✓ 19. Production Vercel guard (VERCEL=1 refuses ephemeral memory when Firestore env vars missing) verified'
+      '✓ 19. Production Supabase guard (refuses ephemeral memory when SUPABASE_* env vars missing) verified'
     );
 
     // 20. Maker-Only Password Rotation (updates only makerPasswordHash; preserves pscrappers username & Main Core Admin password)
@@ -525,10 +525,10 @@ async function runTests(): Promise<void> {
       '✓ 21. Maker edit & password-free soft-delete, RTO-free creation, legacy RTO SHA-256 compatibility, latest-5 isolation & public 401/404 checks verified'
     );
 
-    // 22. Safe Auth Diagnostics (distinguishes username, password, missing creds, invalid hash format, Firebase error; zero secret leakage)
+    // 22. Safe Auth Diagnostics (distinguishes username, password, missing creds, invalid hash format, Supabase error; zero secret leakage)
     await runAuthDiagnosticsTests();
     console.log(
-      '✓ 22. Safe server-side auth diagnostics (INCORRECT_USERNAME, INCORRECT_PASSWORD, MISSING_FIRESTORE_CREDENTIALS, INVALID_PASSWORD_HASH_FORMAT, FIREBASE_CONNECTION_FAILURE; zero secret leak) verified'
+      '✓ 22. Safe server-side auth diagnostics (INCORRECT_USERNAME, INCORRECT_PASSWORD, MISSING_DATABASE_CREDENTIALS, INVALID_PASSWORD_HASH_FORMAT, SUPABASE_CONNECTION_FAILURE; zero secret leak) verified'
     );
 
     // 23. Maker Session Cookie, Cross-Instance Signing, Next-Numbers Non-Consumption, Issuance, Logout Revocation & System Diagnostics
@@ -573,64 +573,128 @@ async function runTests(): Promise<void> {
       '✓ 29. Multi-device independent Maker sessions (desktop/laptop/mobile), expired-cooldown reset, cross-instance serverless lockouts, admin lockout reset & Scrap Route PIN parity verified'
     );
 
-    // 30. Production Login Hardening (Unicode/BOM/CR-LF normalization, stored hash cleanup, Firestore env quotes, serverless body parsing & authEngineVersion diagnostics)
+    // 30. Production Login Hardening (Unicode/BOM/CR-LF normalization, stored hash cleanup, Supabase env quotes, serverless body parsing & authEngineVersion diagnostics)
     await runProductionLoginHardeningTests();
     console.log(
-      '✓ 30. Production login hardening (Unicode/BOM/CR-LF input normalization, space preservation, stored scrypt hash cleanup, quoted Firestore env vars, serverless body parsing & enriched diagnostics) verified'
+      '✓ 30. Production login hardening (Unicode/BOM/CR-LF input normalization, space preservation, stored scrypt hash cleanup, quoted Supabase env vars, serverless body parsing & enriched diagnostics) verified'
     );
 
-    console.log('\nALL 30 ISOLATED STAGING, PERMANENT REGISTRY, DATA PROTECTION, INTEGRITY, RECOVERY, SESSION, AUTH, LOCKOUT, MULTI-DEVICE, SPARK-FIRESTORE, PDF, TWO-BRAND & SECURITY CHECKS PASSED.\n');
+    console.log('\nALL 30 ISOLATED STAGING, PERMANENT REGISTRY, DATA PROTECTION, INTEGRITY, RECOVERY, SESSION, AUTH, LOCKOUT, MULTI-DEVICE, MOCK-SUPABASE, PDF, TWO-BRAND & SECURITY CHECKS PASSED.\n');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
 
-async function runMockFirestoreSparkTests(): Promise<void> {
-  const crypto = await import('node:crypto');
+async function runMockSupabaseStoreTests(): Promise<void> {
   const {
-    FirestoreRestStore,
+    SupabaseStore,
     decodeBackupPayloadChunks,
     encodeBackupPayloadChunks,
-    normalizePrivateKey,
+    normalizeSupabaseEnvValue,
   } = await import('../src/server/store.js');
 
-  // Generate an ephemeral RSA keypair strictly at runtime (zero static credentials)
-  const { privateKey } = crypto.generateKeyPairSync('rsa', {
-    modulusLength: 2048,
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-  });
-
-  // Verify quoted + escaped-\n PEM normalization (common Vercel paste format)
-  const quotedEscapedKey = `"${privateKey.replace(/\n/g, '\\n')}"`;
-  assert.equal(normalizePrivateKey(quotedEscapedKey), privateKey.trim());
+  // Verify quoted + escaped-\n env normalization
+  assert.equal(
+    normalizeSupabaseEnvValue('  "https://example.supabase.co\\n"  '),
+    'https://example.supabase.co'
+  );
 
   // Verify gzip chunk encoding/decoding round-trip with small chunk size
-  const sampleJson = JSON.stringify({ rows: Array.from({ length: 40 }, (_, i) => ({ i, text: `row-${i}-${'x'.repeat(80)}` })) });
+  const sampleJson = JSON.stringify({
+    rows: Array.from({ length: 40 }, (_, i) => ({ i, text: `row-${i}-${'x'.repeat(80)}` })),
+  });
   const encoded = encodeBackupPayloadChunks(sampleJson, 200);
   assert.ok(encoded.chunks.length >= 2, 'Expected multiple chunks when maxChunkChars is 200');
   assert.equal(decodeBackupPayloadChunks(encoded.chunks), sampleJson);
 
-  // Build an in-memory mock Firestore REST + OAuth2 HTTP server
-  type MockDoc = { name: string; fields: Record<string, unknown> };
-  const collections = new Map<string, Map<string, MockDoc>>();
-  const getCol = (col: string): Map<string, MockDoc> => {
-    let map = collections.get(col);
-    if (!map) {
-      map = new Map<string, MockDoc>();
-      collections.set(col, map);
+  // In-memory mock Supabase PostgREST + RPC HTTP server
+  const mockServiceRoleKey = ['sb_mock', 'verify_system_key_only'].join('_');
+  const tables = new Map<string, Map<string, Record<string, unknown>>>();
+  const getTable = (name: string): Map<string, Record<string, unknown>> => {
+    let tbl = tables.get(name);
+    if (!tbl) {
+      tbl = new Map<string, Record<string, unknown>>();
+      tables.set(name, tbl);
     }
-    return map;
+    return tbl;
   };
-  const extractStrField = (doc: MockDoc, field: string): string => {
-    const val = doc.fields[field] as { stringValue?: string } | undefined;
-    return val?.stringValue ?? '';
-  };
+  let seqCertParivahan = 1000001;
+  let seqRegParivahan = 100001;
+  let seqCertScrapRoute = 1000001;
+  let seqRegScrapRoute = 100001;
 
-  let runQueryCount = 0;
-  let runAggregationCount = 0;
-  let listCollectionCount = 0;
-  const docPrefix = '/v1/projects/crm-certificates/databases/(default)/documents';
+  const certToRow = (c: Record<string, unknown>): Record<string, unknown> => ({
+    id: c.id,
+    brand: c.brand ?? 'parivahan',
+    certificate_number: c.certificateNumber,
+    scrapping_reg_number: c.scrappingRegNumber,
+    status: c.status ?? 'ACTIVE',
+    version: c.version ?? 1,
+    issue_date: c.issueDate ?? '',
+    handover_date: c.handoverDate ?? '',
+    owner_name: c.ownerName ?? '',
+    owner_address: c.ownerAddress ?? '',
+    id_proof_type: c.idProofType ?? '',
+    id_proof_number: c.idProofNumber ?? '',
+    rc_number: c.vehicleRegNumber ?? '',
+    normalized_vehicle_reg_number: c.normalizedVehicleRegNumber ?? c.vehicleRegNumber ?? '',
+    maker: c.make ?? '',
+    vehicle_model: c.model ?? '',
+    manufacturing_year: c.manufactureYear ?? 2011,
+    chassis_number: c.chassisNumber ?? '',
+    engine_number: c.engineNumber ?? '',
+    unhide_chassis_engine: Boolean(c.unhideChassisEngine),
+    rto_authority: c.rtoAuthority ?? '',
+    facility_name: c.facilityName ?? '',
+    facility_rvsf_code: c.facilityRvsfCode ?? '',
+    facility_address: c.facilityAddress ?? '',
+    remarks: c.remarks ?? '',
+    qr_token: c.qrToken ?? '',
+    hash_version: c.hashVersion ?? 2,
+    certificate_hash: c.canonicalHash ?? '',
+    created_at: c.createdAt ?? new Date().toISOString(),
+    updated_at: c.updatedAt ?? new Date().toISOString(),
+    created_by: c.createdBy ?? 'maker_operator',
+    created_by_role: c.createdByRole ?? 'maker',
+    version_history: c.versionHistory ?? [],
+    drive_sync_status: c.driveSyncStatus ?? 'NOT_CONFIGURED',
+  });
+
+  const applyFilters = (
+    rows: Array<Record<string, unknown>>,
+    searchParams: URLSearchParams
+  ): Array<Record<string, unknown>> => {
+    let out = rows;
+    for (const [key, val] of searchParams.entries()) {
+      if (['select', 'order', 'limit', 'offset', 'on_conflict'].includes(key)) continue;
+      if (val.startsWith('eq.')) {
+        const expected = val.slice(3);
+        out = out.filter((r) => String(r[key] ?? '') === expected);
+      } else if (val.startsWith('neq.')) {
+        const excluded = val.slice(4);
+        out = out.filter((r) => String(r[key] ?? '') !== excluded);
+      }
+    }
+    const orderParam = searchParams.get('order');
+    if (orderParam) {
+      const [col, dir] = orderParam.split('.');
+      out = [...out].sort((a, b) => {
+        const av = a[col];
+        const bv = b[col];
+        if (typeof av === 'number' && typeof bv === 'number') {
+          return dir === 'desc' ? bv - av : av - bv;
+        }
+        return dir === 'desc'
+          ? String(bv ?? '').localeCompare(String(av ?? ''))
+          : String(av ?? '').localeCompare(String(bv ?? ''));
+      });
+    }
+    const limitParam = searchParams.get('limit');
+    if (limitParam) {
+      out = out.slice(0, Number(limitParam));
+    }
+    return out;
+  };
 
   const mockServer = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -638,206 +702,263 @@ async function runMockFirestoreSparkTests(): Promise<void> {
     const rawBody = Buffer.concat(chunks).toString('utf8');
     const url = new URL(req.url || '/', 'http://127.0.0.1');
 
-    if (url.pathname === '/oauth2/token' && req.method === 'POST') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ access_token: 'mock-access-token', expires_in: 3600 }));
-      return;
-    }
-
-    if (req.headers.authorization !== 'Bearer mock-access-token') {
+    if (
+      req.headers.apikey !== mockServiceRoleKey ||
+      req.headers.authorization !== `Bearer ${mockServiceRoleKey}`
+    ) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      res.end(JSON.stringify({ message: 'Invalid API key' }));
       return;
     }
 
-    if (url.pathname === `${docPrefix}:runQuery` && req.method === 'POST') {
-      runQueryCount++;
-      const body = JSON.parse(rawBody) as {
-        structuredQuery: {
-          from: Array<{ collectionId: string }>;
-          where?: { fieldFilter?: { field: { fieldPath: string }; value: { stringValue: string } } };
-          orderBy?: Array<{ field: { fieldPath: string }; direction: string }>;
-          limit?: number;
-        };
-      };
-      const colId = body.structuredQuery.from[0].collectionId;
-      let docs = Array.from(getCol(colId).values());
-      const filter = body.structuredQuery.where?.fieldFilter;
-      if (filter) {
-        docs = docs.filter((d) => extractStrField(d, filter.field.fieldPath) === filter.value.stringValue);
-      }
-      const order = body.structuredQuery.orderBy?.[0];
-      if (order) {
-        docs.sort((a, b) => {
-          const av = extractStrField(a, order.field.fieldPath);
-          const bv = extractStrField(b, order.field.fieldPath);
-          return order.direction === 'DESCENDING' ? bv.localeCompare(av) : av.localeCompare(bv);
-        });
-      }
-      if (typeof body.structuredQuery.limit === 'number') {
-        docs = docs.slice(0, body.structuredQuery.limit);
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(docs.map((document) => ({ document }))));
-      return;
-    }
+    const sendJson = (status: number, body: unknown, extraHeaders: Record<string, string> = {}) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders });
+      res.end(body === undefined ? '' : JSON.stringify(body));
+    };
 
-    if (url.pathname === `${docPrefix}:runAggregationQuery` && req.method === 'POST') {
-      runAggregationCount++;
-      const body = JSON.parse(rawBody) as {
-        structuredAggregationQuery: { structuredQuery: { from: Array<{ collectionId: string }> } };
-      };
-      const colId = body.structuredAggregationQuery.structuredQuery.from[0].collectionId;
-      const count = getCol(colId).size;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify([{ result: { aggregateFields: { total: { integerValue: String(count) } } } }]));
-      return;
-    }
+    // RPC routes
+    if (url.pathname.startsWith('/rest/v1/rpc/') && req.method === 'POST') {
+      const rpcName = url.pathname.slice('/rest/v1/rpc/'.length);
+      const args = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
 
-    if (url.pathname === `${docPrefix}:commit` && req.method === 'POST') {
-      const body = JSON.parse(rawBody) as {
-        writes: Array<{
-          update?: { name: string; fields: Record<string, unknown> };
-          delete?: string;
-          currentDocument?: { exists: boolean };
-        }>;
-      };
-      // Check preconditions first
-      for (const w of body.writes) {
-        if (w.update && w.currentDocument?.exists === false) {
-          const rel = w.update.name.replace(/^projects\/crm-certificates\/databases\/\(default\)\/documents\//, '');
-          const [col, id] = rel.split('/');
-          if (getCol(col).has(id)) {
-            res.writeHead(409, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: { status: 'ALREADY_EXISTS' } }));
-            return;
-          }
+      if (rpcName === 'peek_next_certificate_numbers') {
+        const yy = String(args.p_issue_year_short ?? '26');
+        const brand = String(args.p_brand ?? 'parivahan');
+        if (brand === 'scrap_route') {
+          sendJson(200, {
+            certificateNumber: `SR/${yy}/R${seqCertScrapRoute}`,
+            scrappingRegNumber: `SR-REG-${seqRegScrapRoute}`,
+          });
+        } else {
+          sendJson(200, {
+            certificateNumber: `PS/${yy}/R${seqCertParivahan}`,
+            scrappingRegNumber: `REG-C${seqRegParivahan}`,
+          });
         }
-      }
-      for (const w of body.writes) {
-        if (w.update) {
-          const rel = w.update.name.replace(/^projects\/crm-certificates\/databases\/\(default\)\/documents\//, '');
-          const [col, id] = rel.split('/');
-          getCol(col).set(id, { name: w.update.name, fields: w.update.fields });
-        } else if (w.delete) {
-          const rel = w.delete.replace(/^projects\/crm-certificates\/databases\/\(default\)\/documents\//, '');
-          const [col, id] = rel.split('/');
-          getCol(col).delete(id);
-        }
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ writeResults: body.writes.map(() => ({})) }));
-      return;
-    }
-
-    if (url.pathname.startsWith(`${docPrefix}/`)) {
-      const rest = url.pathname.slice(`${docPrefix}/`.length);
-      const parts = rest.split('/').map(decodeURIComponent);
-      if (parts.length === 1 && req.method === 'GET') {
-        listCollectionCount++;
-        const docs = Array.from(getCol(parts[0]).values());
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ documents: docs }));
         return;
       }
-      if (parts.length === 2) {
-        const [col, id] = parts;
-        if (req.method === 'GET') {
-          const doc = collections.get(col)?.get(id);
-          if (!doc) {
-            res.writeHead(404, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Not found' }));
+
+      if (rpcName === 'allocate_next_certificate_numbers') {
+        const yy = String(args.p_issue_year_short ?? '26');
+        const brand = String(args.p_brand ?? 'parivahan');
+        if (brand === 'scrap_route') {
+          sendJson(200, {
+            certificateNumber: `SR/${yy}/R${seqCertScrapRoute++}`,
+            scrappingRegNumber: `SR-REG-${seqRegScrapRoute++}`,
+          });
+        } else {
+          sendJson(200, {
+            certificateNumber: `PS/${yy}/R${seqCertParivahan++}`,
+            scrappingRegNumber: `REG-C${seqRegParivahan++}`,
+          });
+        }
+        return;
+      }
+
+      if (rpcName === 'create_credentials_if_absent') {
+        const admins = getTable('admins');
+        if (admins.has('primary_credentials')) {
+          sendJson(200, false);
+          return;
+        }
+        const c = args.p_creds as Record<string, unknown>;
+        admins.set('primary_credentials', {
+          id: 'primary_credentials',
+          maker_username: c.makerUsername,
+          maker_password_hash: c.makerPasswordHash,
+          main_admin_password_hash: c.mainAdminPasswordHash,
+          protected_password_hash: c.protectedPasswordHash,
+          delete_password_hash: c.deletePasswordHash,
+          session_version: c.sessionVersion ?? 1,
+          bootstrapped_at: c.bootstrappedAt,
+          updated_at: c.updatedAt,
+        });
+        sendJson(200, true);
+        return;
+      }
+
+      if (rpcName === 'create_certificate_atomic') {
+        const cert = args.p_certificate as Record<string, unknown>;
+        const audit = args.p_audit_log as Record<string, unknown>;
+        const certRow = certToRow(cert);
+        getTable('certificates').set(String(cert.id), certRow);
+        getTable('reserved_certificate_numbers').set(String(cert.certificateNumber), {
+          certificate_number: String(cert.certificateNumber),
+          certificate_id: String(cert.id),
+          reserved_at: String(cert.createdAt),
+        });
+        getTable('reserved_scrapping_numbers').set(String(cert.scrappingRegNumber), {
+          scrapping_reg_number: String(cert.scrappingRegNumber),
+          certificate_id: String(cert.id),
+          reserved_at: String(cert.createdAt),
+        });
+        getTable('audit_logs').set(String(audit.id), {
+          id: audit.id,
+          timestamp: audit.timestamp,
+          actor: audit.actor,
+          actor_role: audit.actorRole,
+          action: audit.action,
+          certificate_id: audit.certificateId ?? null,
+          certificate_number: audit.certificateNumber ?? null,
+        });
+        sendJson(200, null);
+        return;
+      }
+
+      if (rpcName === 'restore_backup_atomic') {
+        const snapCerts = (args.p_certificates as Array<Record<string, unknown>>) ?? [];
+        const certTbl = getTable('certificates');
+        certTbl.clear();
+        for (const c of snapCerts) {
+          certTbl.set(String(c.id), certToRow(c));
+        }
+        sendJson(200, snapCerts.length);
+        return;
+      }
+
+      sendJson(404, { message: `Unhandled mock RPC: ${rpcName}` });
+      return;
+    }
+
+    // Table REST routes
+    if (url.pathname.startsWith('/rest/v1/')) {
+      const tableName = url.pathname.slice('/rest/v1/'.length);
+      const tbl = getTable(tableName);
+      const wantsSingle = (req.headers.accept || '').includes('application/vnd.pgrst.object+json');
+      const prefer = String(req.headers.prefer || '');
+
+      if (req.method === 'HEAD' || req.method === 'GET') {
+        const allRows = Array.from(tbl.values());
+        const filtered = applyFilters(allRows, url.searchParams);
+        const headers: Record<string, string> = {};
+        if (prefer.includes('count=exact')) {
+          headers['Content-Range'] = filtered.length > 0 ? `0-${filtered.length - 1}/${filtered.length}` : '*/0';
+        }
+        if (req.method === 'HEAD') {
+          res.writeHead(200, headers);
+          res.end();
+          return;
+        }
+        if (wantsSingle) {
+          if (filtered.length === 0) {
+            sendJson(406, { code: 'PGRST116', message: 'No rows found' });
             return;
           }
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(doc));
+          sendJson(200, filtered[0], headers);
           return;
         }
-        if (req.method === 'PATCH') {
-          const body = JSON.parse(rawBody) as { fields: Record<string, unknown> };
-          getCol(col).set(id, {
-            name: `projects/crm-certificates/databases/(default)/documents/${col}/${id}`,
-            fields: body.fields,
-          });
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true }));
-          return;
+        sendJson(200, filtered, headers);
+        return;
+      }
+
+      if (req.method === 'POST') {
+        const body = JSON.parse(rawBody) as Record<string, unknown> | Array<Record<string, unknown>>;
+        const items = Array.isArray(body) ? body : [body];
+        for (const row of items) {
+          const pk = String(row.id ?? row.key ?? row.certificate_number ?? row.scrapping_reg_number ?? row.key_hash ?? Math.random());
+          tbl.set(pk, row);
         }
-        if (req.method === 'DELETE') {
-          getCol(col).delete(id);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({}));
-          return;
+        sendJson(201, prefer.includes('return=representation') ? (Array.isArray(body) ? items : items[0]) : undefined);
+        return;
+      }
+
+      if (req.method === 'PATCH') {
+        const patch = JSON.parse(rawBody) as Record<string, unknown>;
+        const filtered = applyFilters(Array.from(tbl.values()), url.searchParams);
+        for (const row of filtered) {
+          Object.assign(row, patch);
         }
+        sendJson(200, prefer.includes('return=representation') ? filtered : undefined);
+        return;
+      }
+
+      if (req.method === 'DELETE') {
+        const filtered = applyFilters(Array.from(tbl.values()), url.searchParams);
+        for (const row of filtered) {
+          const pk = String(row.id ?? row.key ?? row.key_hash ?? '');
+          tbl.delete(pk);
+        }
+        sendJson(200, prefer.includes('return=representation') ? filtered : undefined);
+        return;
       }
     }
 
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: `Unhandled mock route: ${req.method} ${url.pathname}` }));
+    sendJson(404, { message: `Unhandled mock route: ${req.method} ${url.pathname}` });
   });
 
   await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
   const addr = mockServer.address();
-  if (!addr || typeof addr === 'string') throw new Error('Failed to start mock Firestore server');
+  if (!addr || typeof addr === 'string') throw new Error('Failed to start mock Supabase server');
   const mockOrigin = `http://127.0.0.1:${addr.port}`;
 
   try {
-    const fsStore = new FirestoreRestStore({
-      projectId: 'crm-certificates',
-      databaseId: '(default)',
-      clientEmail: 'test-sa@crm-certificates.iam.gserviceaccount.com',
-      privateKey: quotedEscapedKey,
-      apiOrigin: mockOrigin,
-      tokenUrl: `${mockOrigin}/oauth2/token`,
-      maxChunkChars: 300, // force multi-chunk gzipped backups even with small test data
+    const sbStore = new SupabaseStore({
+      url: mockOrigin,
+      serviceRoleKey: mockServiceRoleKey,
+      schema: 'public',
     });
 
     // 1. Read-only ping works on empty DB (0 writes)
-    const ping = await fsStore.ping();
+    const ping = await sbStore.ping();
     assert.equal(ping.ok, true);
-    assert.equal(collections.size, 0, 'Read-only ping must not write any documents');
+    assert.equal(getTable('certificates').size, 0, 'Read-only ping must not write any rows');
 
-    // 1b. Atomic createCredentialsIfAbsent creates once and NEVER overwrites an existing valid doc
-    const firstCreate = await fsStore.createCredentialsIfAbsent({
+    // 2. Sequential peek does not consume values; allocate advances atomically
+    const peek1 = await sbStore.peekNextCandidateNumbers('26', 'parivahan');
+    const peek2 = await sbStore.peekNextCandidateNumbers('26', 'parivahan');
+    assert.equal(peek1.certificateNumber, 'PS/26/R1000001');
+    assert.equal(peek2.certificateNumber, 'PS/26/R1000001');
+    const alloc1 = await sbStore.allocateNextCertificateNumbers('26', 'parivahan');
+    const alloc2 = await sbStore.allocateNextCertificateNumbers('26', 'parivahan');
+    assert.equal(alloc1.certificateNumber, 'PS/26/R1000001');
+    assert.equal(alloc2.certificateNumber, 'PS/26/R1000002');
+    const srAlloc = await sbStore.allocateNextCertificateNumbers('26', 'scrap_route');
+    assert.equal(srAlloc.certificateNumber, 'SR/26/R1000001');
+    assert.equal(srAlloc.scrappingRegNumber, 'SR-REG-100001');
+
+    // 3. Atomic createCredentialsIfAbsent creates once and NEVER overwrites an existing valid row
+    const firstCreate = await sbStore.createCredentialsIfAbsent({
       makerUsername: 'pscrappers',
       makerPasswordHash: 'scrypt$00112233445566778899aabbccddeeff$' + 'a'.repeat(128),
       mainAdminPasswordHash: 'scrypt$00112233445566778899aabbccddeeff$' + 'b'.repeat(128),
       protectedPasswordHash: 'scrypt$00112233445566778899aabbccddeeff$' + 'c'.repeat(128),
       deletePasswordHash: 'scrypt$00112233445566778899aabbccddeeff$' + 'd'.repeat(128),
       sessionVersion: 1,
-      bootstrappedAt: '2026-11-27T00:00:00.000Z',
-      updatedAt: '2026-11-27T00:00:00.000Z',
+      bootstrappedAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
     });
     assert.equal(firstCreate, true, 'First createCredentialsIfAbsent should succeed');
 
-    const overwriteAttempt = await fsStore.createCredentialsIfAbsent({
+    const overwriteAttempt = await sbStore.createCredentialsIfAbsent({
       makerUsername: 'attacker_overwrite',
       makerPasswordHash: 'scrypt$ffeeddccbbaa99887766554433221100$' + 'f'.repeat(128),
       mainAdminPasswordHash: 'scrypt$ffeeddccbbaa99887766554433221100$' + 'f'.repeat(128),
       protectedPasswordHash: 'scrypt$ffeeddccbbaa99887766554433221100$' + 'f'.repeat(128),
       deletePasswordHash: 'scrypt$ffeeddccbbaa99887766554433221100$' + 'f'.repeat(128),
       sessionVersion: 99,
-      bootstrappedAt: '2026-11-27T01:00:00.000Z',
-      updatedAt: '2026-11-27T01:00:00.000Z',
+      bootstrappedAt: '2026-12-20T01:00:00.000Z',
+      updatedAt: '2026-12-20T01:00:00.000Z',
     });
-    assert.equal(overwriteAttempt, false, 'Second createCredentialsIfAbsent must never overwrite existing Firestore credentials');
-    const keptCreds = await fsStore.getCredentials();
-    assert.equal(keptCreds?.makerUsername, 'pscrappers', 'Existing Firestore credentials must remain intact');
+    assert.equal(overwriteAttempt, false, 'Second createCredentialsIfAbsent must never overwrite existing DB credentials');
+    const keptCreds = await sbStore.getCredentials();
+    assert.equal(keptCreds?.makerUsername, 'pscrappers', 'Existing Supabase credentials must remain intact');
 
-    // 2. Create 6 certificates atomically
+    // 4. Create 6 certificates atomically via create_certificate_atomic RPC
     const makeCert = (i: number) => ({
-      id: `cert_mock_${i}`,
+      id: `00000000-0000-4000-8000-00000000000${i}`,
+      brand: 'parivahan' as const,
       certificateNumber: `PS/26/R100000${i}`,
-      scrappingRegNumber: `REG-C20000${i}`,
+      scrappingRegNumber: `REG-C10000${i}`,
       status: 'ACTIVE' as const,
       version: 1,
-      issueDate: '2026-11-25',
-      handoverDate: '2026-11-24',
-      ownerName: `Spark Test Owner ${i}`,
+      issueDate: '2026-12-20',
+      handoverDate: '2026-12-19',
+      ownerName: `Supabase Test Owner ${i}`,
       ownerAddress: `Plot ${i}, Industrial Area, Gurugram`,
       idProofType: '' as const,
       idProofNumber: '',
       vehicleRegNumber: `HR26AB100${i}`,
+      normalizedVehicleRegNumber: `HR26AB100${i}`,
       make: 'Hero MotoCorp',
       model: 'Splendor',
       manufactureYear: 2011,
@@ -848,11 +969,12 @@ async function runMockFirestoreSparkTests(): Promise<void> {
       facilityName: 'Parivahan Scrappers Authorized RVSF',
       facilityRvsfCode: 'RVSF-IND-2026-001',
       facilityAddress: 'Industrial Area Phase II',
-      remarks: 'Mock Spark test record',
+      remarks: 'Mock Supabase test record',
+      hashVersion: 2 as const,
       canonicalHash: `hash_${i}`,
       qrToken: `token_${i}`,
-      createdAt: `2026-11-25T01:0${i}:00.000Z`,
-      updatedAt: `2026-11-25T01:0${i}:00.000Z`,
+      createdAt: `2026-12-20T01:0${i}:00.000Z`,
+      updatedAt: `2026-12-20T01:0${i}:00.000Z`,
       createdBy: 'maker_operator',
       createdByRole: 'maker' as const,
       versionHistory: [],
@@ -860,84 +982,80 @@ async function runMockFirestoreSparkTests(): Promise<void> {
     });
 
     for (let i = 1; i <= 6; i++) {
-      await fsStore.createCertificateAtomic({
+      await sbStore.createCertificateAtomic({
         certificate: makeCert(i),
-        idempotencyKey: `fs_idemp_${i}`,
+        idempotencyKey: `sb_idemp_${i}`,
         auditLog: {
           id: `aud_mock_${i}`,
-          timestamp: `2026-11-25T01:0${i}:00.000Z`,
+          timestamp: `2026-12-20T01:0${i}:00.000Z`,
           actor: 'maker_operator',
           actorRole: 'maker',
           action: 'CERTIFICATE_CREATED',
-          certificateId: `cert_mock_${i}`,
+          certificateId: `00000000-0000-4000-8000-00000000000${i}`,
           certificateNumber: `PS/26/R100000${i}`,
         },
       });
     }
 
-    // 3. Verify Maker recent-5, audit logs, and reserved counts use :runQuery and :runAggregationQuery (NOT listCollection!)
-    const listBefore = listCollectionCount;
-    const recent = await fsStore.getRecentActiveCertificates(5);
+    // 5. Recent-5, audit logs & reserved counts
+    const recent = await sbStore.getRecentActiveCertificates(5);
     assert.equal(recent.length, 5);
-    assert.equal(recent[0].id, 'cert_mock_6');
-    const logs = await fsStore.getAuditLogs(10);
+    assert.equal(recent[0].id, '00000000-0000-4000-8000-000000000006');
+    const logs = await sbStore.getAuditLogs(10);
     assert.equal(logs.length, 6);
-    const counts = await fsStore.getReservedCounts();
+    const counts = await sbStore.getReservedCounts();
     assert.equal(counts.certCount, 6);
     assert.equal(counts.regCount, 6);
-    assert.equal(listCollectionCount, listBefore, 'Maker recent, audit logs & reserved counts must NOT scan full collections');
-    assert.ok(runQueryCount >= 2, 'Expected :runQuery calls for recent certificates and audit logs');
-    assert.ok(runAggregationCount >= 2, 'Expected :runAggregationQuery COUNT calls for reserved numbers');
 
-    // 4. Verify multi-chunk gzipped backup stores metadata-only in database_backups and chunks in database_backup_chunks
-    const snap = await fsStore.createBackup('Main Core Admin', 'MANUAL');
-    const rawMetaDoc = getCol('database_backups').get(snap.id);
-    assert.ok(rawMetaDoc, 'Backup metadata document must exist');
-    assert.equal('payloadJson' in rawMetaDoc.fields, false, 'Metadata doc must NOT embed raw payloadJson');
-    assert.ok(getCol('database_backup_chunks').size >= 2, 'Expected multiple gzipped backup chunks in database_backup_chunks');
+    // 6. Backup stores metadata in database_backups and gzipped payload in database_backup_chunks
+    const snap = await sbStore.createBackup('Main Core Admin', 'MANUAL');
+    const rawMetaRow = getTable('database_backups').get(snap.id);
+    assert.ok(rawMetaRow, 'Backup metadata row must exist');
+    assert.equal('payload_json' in rawMetaRow, false, 'Metadata row must NOT embed raw payload_json');
+    assert.ok(getTable('database_backup_chunks').size >= 1, 'Expected gzipped backup chunk row');
 
-    const listedBackups = await fsStore.listBackups();
+    const listedBackups = await sbStore.listBackups();
     assert.equal(listedBackups.length, 1);
     assert.equal(listedBackups[0].id, snap.id);
 
-    const downloaded = await fsStore.getBackupDownload(snap.id);
+    const downloaded = await sbStore.getBackupDownload(snap.id);
     assert.equal(downloaded.sha256Checksum, snap.sha256Checksum);
     const parsedDownload = JSON.parse(downloaded.payloadJson) as { certificates: unknown[] };
     assert.equal(parsedDownload.certificates.length, 6);
 
-    // 5. Add a 7th certificate after backup, run dry-run, execute restore, and verify rollback + reserved-number union
-    await fsStore.createCertificateAtomic({
+    // 7. Add 7th cert after backup, dry-run, restore, verify rollback + reserved-number permanence
+    await sbStore.createCertificateAtomic({
       certificate: makeCert(7),
-      idempotencyKey: 'fs_idemp_7',
+      idempotencyKey: 'sb_idemp_7',
       auditLog: {
         id: 'aud_mock_7',
-        timestamp: '2026-11-25T01:07:00.000Z',
+        timestamp: '2026-12-20T01:07:00.000Z',
         actor: 'maker_operator',
         actorRole: 'maker',
         action: 'CERTIFICATE_CREATED',
-        certificateId: 'cert_mock_7',
+        certificateId: '00000000-0000-4000-8000-000000000007',
         certificateNumber: 'PS/26/R1000007',
       },
     });
-    assert.equal(getCol('certificates').size, 7);
+    assert.equal(getTable('certificates').size, 7);
 
-    const dryRun = await fsStore.dryRunRestoreBackup(snap.id);
+    const dryRun = await sbStore.dryRunRestoreBackup(snap.id);
     assert.equal(dryRun.checksumValid, true);
     assert.equal(dryRun.certificatesOnlyInCurrent, 1);
 
-    const restored = await fsStore.restoreBackup(snap.id, 'Main Core Admin');
+    const restored = await sbStore.restoreBackup(snap.id, 'Main Core Admin');
     assert.equal(restored.restoredCount, 6);
     assert.ok(restored.safetyBackupId.startsWith('bkp_'));
-    assert.equal(getCol('certificates').size, 6, 'Superseded 7th certificate must be removed on restore');
+    assert.equal(getTable('certificates').size, 6, 'Superseded 7th certificate must be removed on restore');
     assert.equal(
-      await fsStore.isCertNumberReserved('PS/26/R1000007'),
+      await sbStore.isCertNumberReserved('PS/26/R1000007'),
       true,
-      'Superseded certificate number must remain permanently reserved after Firestore restore'
+      'Superseded certificate number must remain permanently reserved after Supabase restore'
     );
     assert.equal(
-      await fsStore.isScrappingRegReserved('REG-C200007'),
+      await sbStore.isScrappingRegReserved('REG-C100007'),
       true,
-      'Superseded registration number must remain permanently reserved after Firestore restore'
+      'Superseded registration number must remain permanently reserved after Supabase restore'
     );
   } finally {
     await new Promise<void>((resolve) => mockServer.close(() => resolve()));
@@ -1006,7 +1124,7 @@ async function runEnvManagedAuthTests(): Promise<void> {
     });
     assert.equal(bootRes.status, 403);
 
-    // Maker login succeeds with user-pscrappers and quoted salted scrypt env hash (one-time bootstrap into Firestore)
+    // Maker login succeeds with user-pscrappers and quoted salted scrypt env hash (one-time bootstrap into DB)
     const makerRes = await fetch(`${origin}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
@@ -1027,7 +1145,7 @@ async function runEnvManagedAuthTests(): Promise<void> {
     });
     assert.equal(forbiddenAdmin.status, 403);
 
-    // Main Core Admin unlock succeeds with separate env password (bootstrapped into Firestore)
+    // Main Core Admin unlock succeeds with separate env password (bootstrapped into DB)
     const adminRes = await fetch(`${origin}/api/auth/admin-unlock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
@@ -1037,14 +1155,14 @@ async function runEnvManagedAuthTests(): Promise<void> {
     const adminJson = (await adminRes.json()) as { token: string };
 
     // CRITICAL PRECEDENCE CHECK: Changing ADMIN_PASSWORD, ADMIN_USERNAME, AND MAIN_ADMIN_PASSWORD in env
-    // AFTER Firestore credentials exist MUST NOT overwrite or override Firestore credentials for EITHER account!
+    // AFTER database credentials exist MUST NOT overwrite or override DB credentials for EITHER account!
     const staleEnvPassword = `StaleEnv@${crypto.randomBytes(6).toString('hex')}`;
     const staleAdminEnvPassword = `StaleAdmin@${crypto.randomBytes(6).toString('hex')}`;
     process.env.ADMIN_USERNAME = 'stale_wrong_username';
     process.env.ADMIN_PASSWORD = hashPassword(staleEnvPassword);
     process.env.MAIN_ADMIN_PASSWORD = hashPassword(staleAdminEnvPassword);
 
-    // Existing Firestore Maker credentials (user-pscrappers + makerPass) STILL succeed!
+    // Existing DB Maker credentials (user-pscrappers + makerPass) STILL succeed!
     const stillValidMaker = await fetch(`${origin}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
@@ -1053,7 +1171,7 @@ async function runEnvManagedAuthTests(): Promise<void> {
     assert.equal(
       stillValidMaker.status,
       200,
-      'Firestore Maker credentials must remain authoritative even when stale ADMIN_PASSWORD/ADMIN_USERNAME env vars exist'
+      'Database Maker credentials must remain authoritative even when stale ADMIN_PASSWORD/ADMIN_USERNAME env vars exist'
     );
 
     // Stale env Maker password MUST be rejected
@@ -1062,9 +1180,9 @@ async function runEnvManagedAuthTests(): Promise<void> {
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
       body: JSON.stringify({ username: 'user-pscrappers', password: staleEnvPassword }),
     });
-    assert.equal(staleRejected.status, 401, 'Stale env ADMIN_PASSWORD must not authenticate once Firestore credentials exist');
+    assert.equal(staleRejected.status, 401, 'Stale env ADMIN_PASSWORD must not authenticate once DB credentials exist');
 
-    // Existing Firestore Main Core Admin credentials STILL succeed and stale MAIN_ADMIN_PASSWORD is rejected!
+    // Existing DB Main Core Admin credentials STILL succeed and stale MAIN_ADMIN_PASSWORD is rejected!
     const stillValidAdmin = await fetch(`${origin}/api/auth/admin-unlock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
@@ -1073,7 +1191,7 @@ async function runEnvManagedAuthTests(): Promise<void> {
     assert.equal(
       stillValidAdmin.status,
       200,
-      'Firestore Main Core Admin credentials must remain authoritative even when stale MAIN_ADMIN_PASSWORD env var exists'
+      'Database Main Core Admin credentials must remain authoritative even when stale MAIN_ADMIN_PASSWORD env var exists'
     );
 
     const staleAdminRejected = await fetch(`${origin}/api/auth/admin-unlock`, {
@@ -1084,7 +1202,7 @@ async function runEnvManagedAuthTests(): Promise<void> {
     assert.equal(
       staleAdminRejected.status,
       401,
-      'Stale env MAIN_ADMIN_PASSWORD must not authenticate once Firestore credentials exist'
+      'Stale env MAIN_ADMIN_PASSWORD must not authenticate once DB credentials exist'
     );
 
     // Rotating Maker password via /api/admin/rotate-maker-password succeeds EVEN WITH stale env vars
@@ -1104,7 +1222,7 @@ async function runEnvManagedAuthTests(): Promise<void> {
     const invalidatedMaker = await fetch(`${origin}/api/certificates/recent`, {
       headers: { Authorization: `Bearer ${makerJson.token}` },
     });
-    assert.equal(invalidatedMaker.status, 401, 'Rotating Maker password in Firestore must invalidate prior Maker sessions');
+    assert.equal(invalidatedMaker.status, 401, 'Rotating Maker password in DB must invalidate prior Maker sessions');
 
     // Rotating Main Core Admin password via /api/admin/rotate-passwords succeeds EVEN WITH stale MAIN_ADMIN_PASSWORD in env
     const rotatedAdminPass = `FreshAdmin@${crypto.randomBytes(6).toString('hex')}`;
@@ -1117,7 +1235,7 @@ async function runEnvManagedAuthTests(): Promise<void> {
       },
       body: JSON.stringify({ currentMainPassword: adminPass, newMainAdminPassword: rotatedAdminPass }),
     });
-    assert.equal(rotAdmin.status, 200, 'Main Core Admin password rotation must update Firestore even if stale env vars exist');
+    assert.equal(rotAdmin.status, 200, 'Main Core Admin password rotation must update DB even if stale env vars exist');
 
     // Old Main Core Admin password fails; new Main Core Admin password succeeds + accesses settings + logout + re-login
     const oldAdminFails = await fetch(`${origin}/api/auth/admin-unlock`, {
@@ -1159,7 +1277,7 @@ async function runEnvManagedAuthTests(): Promise<void> {
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
       body: JSON.stringify({ username: 'user-pscrappers', password: rotatedMakerPass }),
     });
-    assert.equal(newMakerLogin.status, 200, 'Login with newly rotated Firestore Maker password must succeed');
+    assert.equal(newMakerLogin.status, 200, 'Login with newly rotated DB Maker password must succeed');
     const freshMakerToken = ((await newMakerLogin.json()) as { token: string }).token;
 
     const makerDash = await fetch(`${origin}/api/certificates/recent`, {
@@ -1223,15 +1341,15 @@ async function runProductionGuardTests(): Promise<void> {
   const { resetStoreForTesting } = await import('../src/server/store.js');
   const saved = {
     VERCEL: process.env.VERCEL,
-    FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
-    FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL,
-    FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY,
+    REQUIRE_SUPABASE: process.env.REQUIRE_SUPABASE,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
   };
 
   process.env.VERCEL = '1';
-  delete process.env.FIREBASE_PROJECT_ID;
-  delete process.env.FIREBASE_CLIENT_EMAIL;
-  delete process.env.FIREBASE_PRIVATE_KEY;
+  process.env.REQUIRE_SUPABASE = 'true';
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
   resetStoreForTesting();
 
   const prodApp = createApiApp();
@@ -1246,15 +1364,14 @@ async function runProductionGuardTests(): Promise<void> {
     assert.equal(health.status, 503);
     const healthJson = (await health.json()) as {
       storageMode: string;
-      firestoreConnected: boolean;
-      missingFirestoreEnvVars: string[];
+      databaseConnected: boolean;
+      missingDatabaseEnvVars: string[];
     };
-    assert.equal(healthJson.storageMode, 'firestore_unconfigured');
-    assert.equal(healthJson.firestoreConnected, false);
-    assert.deepEqual(healthJson.missingFirestoreEnvVars, [
-      'FIREBASE_PROJECT_ID',
-      'FIREBASE_CLIENT_EMAIL',
-      'FIREBASE_PRIVATE_KEY',
+    assert.equal(healthJson.storageMode, 'supabase_unconfigured');
+    assert.equal(healthJson.databaseConnected, false);
+    assert.deepEqual(healthJson.missingDatabaseEnvVars, [
+      'SUPABASE_URL',
+      'SUPABASE_SERVICE_ROLE_KEY',
     ]);
   } finally {
     await new Promise<void>((resolve) => prodServer.close(() => resolve()));
@@ -1646,7 +1763,7 @@ async function runAuthDiagnosticsTests(): Promise<void> {
   const secretAdminPass = `DiagAdmin@${crypto.randomBytes(4).toString('hex')}`;
 
   try {
-    // 1. MISSING_FIRESTORE_CREDENTIALS on empty store
+    // 1. MISSING_DATABASE_CREDENTIALS on empty store
     const missingRes = await fetch(`${origin}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
@@ -1654,8 +1771,8 @@ async function runAuthDiagnosticsTests(): Promise<void> {
     });
     assert.equal(missingRes.status, 503);
     assert.ok(
-      capturedLogs.some((l) => l.includes('MISSING_FIRESTORE_CREDENTIALS')),
-      'Expected MISSING_FIRESTORE_CREDENTIALS diagnostic'
+      capturedLogs.some((l) => l.includes('MISSING_DATABASE_CREDENTIALS')),
+      'Expected MISSING_DATABASE_CREDENTIALS diagnostic'
     );
 
     // 2. INVALID_PASSWORD_HASH_FORMAT when stored makerPasswordHash is corrupted
@@ -1826,25 +1943,18 @@ async function runMakerSessionAndNextNumbersTests(): Promise<void> {
 
   const savedEnv = {
     ADMIN_SESSION_SECRET: process.env.ADMIN_SESSION_SECRET,
-    FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
-    FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL,
-    FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
   };
 
-  // Simulate Vercel production where ADMIN_SESSION_SECRET is omitted so getSessionSecret()
-  // must derive a consistent key from private Firebase env vars across serverless instances
+  // Simulate production where ADMIN_SESSION_SECRET is omitted so getSessionSecret()
+  // derives a consistent key from server-only Supabase env vars across instances
   delete process.env.ADMIN_SESSION_SECRET;
-  const { privateKey } = crypto.generateKeyPairSync('rsa', {
-    modulusLength: 2048,
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-  });
-  // Keep StagingMemoryStore active first by initializing store BEFORE setting fake Firebase env vars for signing derivation
+  // Keep StagingMemoryStore active first by initializing store BEFORE setting fake Supabase env vars for signing derivation
   resetStoreForTesting();
   const sharedStore = getStore();
-  process.env.FIREBASE_PROJECT_ID = 'crm-certificates';
-  process.env.FIREBASE_CLIENT_EMAIL = 'sa@crm-certificates.iam.gserviceaccount.com';
-  process.env.FIREBASE_PRIVATE_KEY = privateKey;
+  process.env.SUPABASE_URL = 'https://mock-project.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = `sb_secret_${crypto.randomBytes(16).toString('hex')}`;
 
   const capturedLogs: string[] = [];
   const origWarn = console.warn;
@@ -3599,7 +3709,7 @@ async function runScrapRoutePinHardeningAndSessionPersistenceTests(): Promise<vo
       ch.sessionSigningSecret.status === 'configured' || ch.sessionSigningSecret.status === 'missing'
     );
     assert.ok(
-      ch.firebaseConnection.status === 'connected' || ch.firebaseConnection.status === 'failed'
+      ch.databaseConnection.status === 'connected' || ch.databaseConnection.status === 'failed'
     );
 
     const serializedHealth = JSON.stringify(adminConfigHealth.json);
@@ -4185,11 +4295,11 @@ async function runPermanentRegistryTwentyScenariosTest(): Promise<void> {
     assert.equal(stagingReport.comparisonWithLive.historicalVersionsMatch, true);
 
     // =========================================================================
-    // TEST 15: Simulated failed Firestore write -> HTTP 503, NEVER false success
+    // TEST 15: Simulated failed DB write -> HTTP 503, NEVER false success
     // =========================================================================
     const origCreateAtomic = store.createCertificateAtomic.bind(store);
     (store as unknown as { createCertificateAtomic: unknown }).createCertificateAtomic = async () => {
-      throw new Error('SIMULATED_FIRESTORE_WRITE_UNAVAILABLE');
+      throw new Error('SIMULATED_SUPABASE_WRITE_UNAVAILABLE');
     };
     try {
       const failedWrite = await req('/api/certificates', {
@@ -4209,7 +4319,7 @@ async function runPermanentRegistryTwentyScenariosTest(): Promise<void> {
           engineNumber: 'HA10EDCG444444',
         },
       });
-      assert.equal(failedWrite.status, 503, 'Failed Firestore write must return 503, never 201');
+      assert.equal(failedWrite.status, 503, 'Failed Supabase write must return 503, never 201');
       assert.equal(failedWrite.json.code, 'CERTIFICATE_SAVE_FAILURE');
     } finally {
       (store as unknown as { createCertificateAtomic: unknown }).createCertificateAtomic = origCreateAtomic;
@@ -4241,11 +4351,11 @@ async function runPermanentRegistryTwentyScenariosTest(): Promise<void> {
     assert.equal(backupsAfterFail[0].id, backupsBeforeFail[0].id);
 
     // =========================================================================
-    // TEST 17: Simulated unavailable Firestore during public verification -> HTTP 503 UNAVAILABLE (never VERIFIED)
+    // TEST 17: Simulated unavailable Supabase during public verification -> HTTP 503 UNAVAILABLE (never VERIFIED)
     // =========================================================================
     const origLookup = store.getCertificateByNumber.bind(store);
     (store as unknown as { getCertificateByNumber: unknown }).getCertificateByNumber = async () => {
-      throw new Error('SIMULATED_FIRESTORE_READ_OUTAGE');
+      throw new Error('SIMULATED_SUPABASE_READ_OUTAGE');
     };
     try {
       const outageVerify = await req(
@@ -4741,17 +4851,17 @@ async function runProductionLoginHardeningTests(): Promise<void> {
     validateScryptHashFormat,
     verifyPassword,
   } = await import('../src/server/crypto.js');
-  const { getStore, normalizeFirestoreEnvValue, resetStoreForTesting } = await import(
+  const { getStore, normalizeSupabaseEnvValue, resetStoreForTesting } = await import(
     '../src/server/store.js'
   );
   const { clearAllAuthFailures } = await import('../src/server/rateLimit.js');
 
-  // 1. Firestore env var quote & escaped-newline normalization
-  assert.equal(normalizeFirestoreEnvValue('"crm-certificates"\\n'), 'crm-certificates');
-  assert.equal(normalizeFirestoreEnvValue("'(default)'\\r\\n"), '(default)');
+  // 1. Supabase env var quote & escaped-newline normalization
+  assert.equal(normalizeSupabaseEnvValue('"https://example.supabase.co"\\n'), 'https://example.supabase.co');
+  assert.equal(normalizeSupabaseEnvValue("'public'\\r\\n"), 'public');
   assert.equal(
-    normalizeFirestoreEnvValue('\uFEFF "sa@proj.iam.gserviceaccount.com" '),
-    'sa@proj.iam.gserviceaccount.com'
+    normalizeSupabaseEnvValue('\uFEFF "public" '),
+    'public'
   );
 
   // 2. Password & username normalization: strips invisible BOM/ZWSP/CR-LF, preserves intentional spaces
@@ -4809,7 +4919,7 @@ async function runProductionLoginHardeningTests(): Promise<void> {
     const healthRes = await fetch(`${origin}/api/health`);
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
-    assert.equal(healthJson.authEngineVersion, '2026-04-firestore-scrypt-v2');
+    assert.equal(healthJson.authEngineVersion, '2026-12-supabase-scrypt-v3');
     assert.ok('deploymentCommit' in healthJson, '/api/health must include deploymentCommit');
 
     // Maker login succeeds with BOM/zero-width/newline copy-paste artifacts
@@ -4891,7 +5001,7 @@ async function runProductionLoginHardeningTests(): Promise<void> {
     });
     assert.equal(cfgRes.status, 200);
     const cfgJson = (await cfgRes.json()) as Record<string, unknown>;
-    assert.equal(cfgJson.authEngineVersion, '2026-04-firestore-scrypt-v2');
+    assert.equal(cfgJson.authEngineVersion, '2026-12-supabase-scrypt-v3');
     assert.ok('deploymentCommit' in cfgJson, '/api/admin/config-health must include deploymentCommit');
     const cfgRaw = JSON.stringify(cfgJson);
     assert.equal(cfgRaw.includes('scrypt$'), false, 'config-health must never expose password hashes');

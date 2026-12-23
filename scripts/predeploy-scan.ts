@@ -28,6 +28,7 @@ const SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: 'Private Key Block', regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { label: 'Google API Key', regex: /AIza[0-9A-Za-z\-_]{35}/ },
   { label: 'GitHub PAT', regex: /ghp_[0-9A-Za-z]{36}/ },
+  { label: 'Supabase Secret Key', regex: /\bsb_secret_[A-Za-z0-9_\-]{16,}/ },
 ];
 
 const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.vercel']);
@@ -247,6 +248,9 @@ function walk(
             findings.push(`[SECRET_DETECTED] ${label} found in ${relPath}`);
           }
         }
+        if (/VITE_SUPABASE_SERVICE_ROLE_KEY\b/.test(content)) {
+          findings.push(`[CLIENT_SECRET_ENV] VITE_SUPABASE_SERVICE_ROLE_KEY is forbidden in ${relPath} (service_role key must be server-only).`);
+        }
       }
     }
   }
@@ -282,8 +286,11 @@ function checkDistOutputForEnvLeaks(rootDir: string, findings: string[]): void {
               findings.push(`[BUNDLE_SECRET_LEAK] ${label} found in frontend build output ${relPath}`);
             }
           }
-          if (/process\.env\.(FIREBASE_PRIVATE_KEY|FIREBASE_CLIENT_EMAIL|GOOGLE_DRIVE_PRIVATE_KEY|ADMIN_SESSION_SECRET|CRON_SECRET|SCRAP_ROUTE_PIN|MAIN_ADMIN_PASSWORD|ADMIN_PASSWORD)\b/.test(content)) {
-            findings.push(`[BUNDLE_ENV_REF] Server-only process.env secret access found in frontend bundle ${relPath}`);
+          if (/(?:process\.env\.|import\.meta\.env\.)(SUPABASE_SERVICE_ROLE_KEY|VITE_SUPABASE_SERVICE_ROLE_KEY|GOOGLE_DRIVE_PRIVATE_KEY|ADMIN_SESSION_SECRET|CRON_SECRET|SCRAP_ROUTE_PIN|MAIN_ADMIN_PASSWORD|ADMIN_PASSWORD)\b/.test(content)) {
+            findings.push(`[BUNDLE_ENV_REF] Server-only secret env reference found in frontend bundle ${relPath}`);
+          }
+          if (/SUPABASE_SERVICE_ROLE_KEY/.test(content)) {
+            findings.push(`[BUNDLE_SECRET_LEAK] SUPABASE_SERVICE_ROLE_KEY identifier found in frontend bundle ${relPath}`);
           }
         }
       }
@@ -296,15 +303,18 @@ const FORBIDDEN_CODE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: 'Demo Certificate Auto-Seeding', regex: /\b(seedDemoCertificates|autoSeedCertificates|importHistoricalCertificates)\b/ },
 ];
 
-function checkFirestoreRules(rootDir: string, findings: string[]): void {
-  const rulesPath = path.join(rootDir, 'firestore.rules');
-  if (!fs.existsSync(rulesPath)) {
-    findings.push('[SECURITY_RULES] Missing firestore.rules file.');
+function checkSupabaseMigrationRules(rootDir: string, findings: string[]): void {
+  const migrationPath = path.join(rootDir, 'supabase', 'migrations', '001_initial_schema.sql');
+  if (!fs.existsSync(migrationPath)) {
+    findings.push('[SECURITY_RULES] Missing supabase/migrations/001_initial_schema.sql file.');
     return;
   }
-  const content = fs.readFileSync(rulesPath, 'utf8');
-  if (!/allow\s+read\s*,\s*write\s*:\s*if\s+false\s*;/.test(content)) {
-    findings.push('[SECURITY_RULES] firestore.rules must enforce zero-trust `allow read, write: if false;`.');
+  const content = fs.readFileSync(migrationPath, 'utf8');
+  if (!/ENABLE\s+ROW\s+LEVEL\s+SECURITY/i.test(content)) {
+    findings.push('[SECURITY_RULES] Supabase migration must enable Row Level Security (RLS) on tables.');
+  }
+  if (!/REVOKE\s+ALL[\s\S]*anon[\s\S]*authenticated/i.test(content)) {
+    findings.push('[SECURITY_RULES] Supabase migration must revoke privileges from anon and authenticated roles.');
   }
 }
 
@@ -323,7 +333,7 @@ walk(rootDir, rootDir, findings, {
   ignoredLocalEnvFiles,
 });
 checkDistOutputForEnvLeaks(rootDir, findings);
-checkFirestoreRules(rootDir, findings);
+checkSupabaseMigrationRules(rootDir, findings);
 
 // Scan runtime source directories (src/, api/) for destructive auto-wipe or demo seeding code
 for (const runtimeDir of ['src', 'api']) {
@@ -367,6 +377,6 @@ if (ignoredLocalEnvFiles.length > 0) {
 }
 
 console.log(
-  'Pre-deployment scan PASSED: .gitignore & .vercelignore verified, 0 bundled/tracked env files, 0 historical certificate files, 0 backup dumps, 0 hardcoded secrets, 0 destructive auto-wipe patterns, zero-trust firestore.rules verified.'
+  'Pre-deployment scan PASSED: .gitignore & .vercelignore verified, 0 bundled/tracked env files, 0 historical certificate files, 0 backup dumps, 0 hardcoded secrets, 0 destructive auto-wipe patterns, Supabase RLS migration verified.'
 );
 

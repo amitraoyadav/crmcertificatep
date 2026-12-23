@@ -189,9 +189,9 @@ export function clearAllAuthFailures(): void {
 }
 
 /**
- * Serverless-safe shared rate-limit check backed by Firestore (`auth_rate_limits`)
+ * Serverless-safe shared rate-limit check backed by Supabase (`auth_rate_limits`)
  * with graceful fallback to process-local memory on transient storage errors.
- * Performs 0 Firestore writes on normal clean logins.
+ * Performs 0 database writes on normal clean logins.
  */
 export async function checkRateLimitShared(
   store: RegistryStore,
@@ -205,7 +205,7 @@ export async function checkRateLimitShared(
   const now = Date.now();
   const keyHash = hashRateLimitKey(key);
 
-  if (store.mode !== 'firestore_unconfigured') {
+  if (store.mode !== 'supabase_unconfigured') {
     try {
       const stored = await store.getAuthRateLimit(keyHash);
       if (!stored) {
@@ -254,7 +254,7 @@ export async function checkRateLimitShared(
         hasSharedRecord: true,
       };
     } catch {
-      // Fall through to process-local limiter on transient Firestore outage
+      // Fall through to process-local limiter on transient Supabase outage
     }
   }
 
@@ -274,7 +274,7 @@ export async function recordAuthFailureShared(
   const now = Date.now();
   const keyHash = hashRateLimitKey(key);
 
-  if (store.mode !== 'firestore_unconfigured') {
+  if (store.mode !== 'supabase_unconfigured') {
     try {
       const stored = await store.getAuthRateLimit(keyHash);
       const bucket = stored
@@ -295,7 +295,7 @@ export async function recordAuthFailureShared(
       });
       return result;
     } catch {
-      // Fall through to process-local limiter on transient Firestore outage
+      // Fall through to process-local limiter on transient Supabase outage
     }
   }
 
@@ -308,7 +308,7 @@ export async function clearAuthFailuresShared(
   hadSharedRecord = true
 ): Promise<void> {
   buckets.delete(key);
-  if (!hadSharedRecord || store.mode === 'firestore_unconfigured') return;
+  if (!hadSharedRecord || store.mode === 'supabase_unconfigured') return;
   try {
     await store.deleteAuthRateLimit(hashRateLimitKey(key));
   } catch {
@@ -331,7 +331,7 @@ export async function clearAllAuthFailuresShared(
     }
   }
 
-  if (store.mode === 'firestore_unconfigured') return 0;
+  if (store.mode === 'supabase_unconfigured') return 0;
   try {
     return await store.clearAuthRateLimits(scope);
   } catch {

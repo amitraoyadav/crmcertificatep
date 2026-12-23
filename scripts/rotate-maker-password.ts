@@ -10,20 +10,20 @@ import {
   validateScryptHashFormat,
   verifyPassword,
 } from '../src/server/crypto.js';
-import { FirestoreRestStore, normalizePrivateKey, resetStoreForTesting } from '../src/server/store.js';
+import { SupabaseStore, normalizeSupabaseEnvValue, resetStoreForTesting } from '../src/server/store.js';
 
 /**
- * Secure Maker-Only Password Rotation & Live Verification CLI for Firestore `admins/primary_credentials`.
+ * Secure Maker-Only Password Rotation & Live Verification CLI for Supabase `admins/primary_credentials`.
  *
  * Guarantees:
  * - Never deletes or recreates `admins/primary_credentials`.
- * - Keeps `makerUsername` (`pscrappers`) unchanged.
+ * - Keeps `makerUsername` unchanged.
  * - Keeps `mainAdminPasswordHash`, `protectedPasswordHash`, and `deletePasswordHash` untouched.
  * - Never modifies any certificate records.
- * - Never prints any password, private key, session token, or hash to stdout/stderr.
+ * - Never prints any password, key, session token, or hash to stdout/stderr.
  * - Uses the exact same scrypt implementation (`hashPassword` / `verifyPassword`) as login.
- * - After updating Firestore, verifies real login, logout, re-login, Main Core Admin unlock,
- *   and unchanged certificate count against the actual configured Firebase project.
+ * - After updating Supabase PostgreSQL, verifies real login, logout, re-login, Main Core Admin unlock,
+ *   and unchanged certificate count.
  */
 
 function promptHidden(promptText: string): Promise<string> {
@@ -146,30 +146,28 @@ async function runLiveEndToEndAuthVerification(params: {
 }
 
 async function main(): Promise<void> {
-  const projectId = process.env.FIREBASE_PROJECT_ID?.trim() || '';
-  const databaseId = process.env.FIREBASE_DATABASE_ID?.trim() || '(default)';
-  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim() || '';
-  const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim() || '';
+  const url = normalizeSupabaseEnvValue(process.env.SUPABASE_URL);
+  const serviceRoleKey = normalizeSupabaseEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  const schema = normalizeSupabaseEnvValue(process.env.SUPABASE_DB_SCHEMA) || 'public';
 
-  if (!projectId || !clientEmail || !rawPrivateKey) {
+  if (!url || !serviceRoleKey) {
     console.error(
-      '\n[FAILED] Missing FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, or FIREBASE_PRIVATE_KEY.\n' +
-        'Export your private Firebase service-account env vars in your shell and re-run.\n'
+      '\n[FAILED] Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY.\n' +
+        'Export your server-only Supabase env vars in your shell and re-run.\n'
     );
     process.exit(1);
   }
 
-  const store = new FirestoreRestStore({
-    projectId,
-    databaseId,
-    clientEmail,
-    privateKey: normalizePrivateKey(rawPrivateKey),
+  const store = new SupabaseStore({
+    url,
+    serviceRoleKey,
+    schema,
   });
 
   const existing = await store.getCredentials();
   if (!existing) {
     console.error(
-      '\n[FAILED] Firestore document admins/primary_credentials was not found.\n' +
+      '\n[FAILED] Supabase admins/primary_credentials row was not found.\n' +
         'This tool only rotates an existing Maker password hash and will not create or reset credentials.\n'
     );
     process.exit(1);
@@ -180,7 +178,7 @@ async function main(): Promise<void> {
 
   console.log('\nParivahan Scrappers — Secure Maker-Only Password Rotation');
   console.log('---------------------------------------------------------');
-  console.log(`Firebase Project       : ${projectId} (${databaseId})`);
+  console.log(`Supabase Host          : ${store.databaseHost} (${store.databaseSchema})`);
   console.log(`Maker Username         : ${existing.makerUsername} (preserved untouched)`);
   console.log(`Existing Hash Format   : ${existingHashCheck.valid ? 'valid scrypt$salt$key' : `INVALID (${existingHashCheck.reason})`}`);
   console.log(`Main Core Admin        : unchanged (preserved intact)`);
@@ -188,8 +186,8 @@ async function main(): Promise<void> {
 
   if (normalizeEnvValue(process.env.ADMIN_PASSWORD)) {
     console.log(
-      '[INFO] ADMIN_PASSWORD is present in your environment. Firestore admins/primary_credentials\n' +
-        '       is now authoritative for Maker login, so stale ADMIN_PASSWORD env values are ignored.\n'
+      '[INFO] ADMIN_PASSWORD is present in your environment. Supabase admins/primary_credentials\n' +
+        '       is authoritative for Maker login, so stale ADMIN_PASSWORD env values are ignored.\n'
     );
   }
 
@@ -237,7 +235,7 @@ async function main(): Promise<void> {
     actorRole: 'main_admin',
     action: 'PASSWORD_ROTATED',
     reason: 'Rotated Maker password hash only via secure CLI (username and Main Core Admin unchanged)',
-    metadata: { scope: 'maker_only', authSource: 'firestore', newSessionVersion: nextVersion },
+    metadata: { scope: 'maker_only', authSource: 'supabase', newSessionVersion: nextVersion },
   });
 
   // Read back and verify hash integrity without printing any password or hash
@@ -248,12 +246,12 @@ async function main(): Promise<void> {
     reloaded?.makerUsername !== existing.makerUsername ||
     reloaded?.mainAdminPasswordHash !== existing.mainAdminPasswordHash
   ) {
-    console.error('\n[FAILED] Post-write Firestore verification failed.\n');
+    console.error('\n[FAILED] Post-write Supabase verification failed.\n');
     process.exit(1);
   }
 
-  console.log('\n[PASSED] Firestore admins/primary_credentials updated (makerPasswordHash only).');
-  console.log('Running real end-to-end authentication test against configured Firebase project...');
+  console.log('\n[PASSED] Supabase admins/primary_credentials updated (makerPasswordHash only).');
+  console.log('Running real end-to-end authentication test against configured Supabase PostgreSQL...');
 
   const e2e = await runLiveEndToEndAuthVerification({
     makerUsername: reloaded.makerUsername,

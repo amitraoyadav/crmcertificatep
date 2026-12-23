@@ -238,7 +238,7 @@ export const PublicVerifyView: React.FC<PublicVerifyViewProps> = ({
             {result.unavailable ? (
               /* ==============================================================
                  VERIFICATION TEMPORARILY UNAVAILABLE PANEL (DB/Network Outage)
-                 NEVER shows VERIFIED or cached data when Firestore is unreachable
+                 NEVER shows VERIFIED or cached data when the database is unreachable
                  ============================================================== */
               <section
                 aria-label="Verification Temporarily Unavailable"

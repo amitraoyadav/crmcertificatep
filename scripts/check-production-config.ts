@@ -9,24 +9,23 @@ import {
 } from '../src/server/crypto.js';
 import { AUTH_ENGINE_VERSION } from '../src/server/app.js';
 import {
-  FirestoreRestStore,
-  normalizeFirestoreEnvValue,
-  normalizePrivateKey,
+  SupabaseStore,
+  normalizeSupabaseEnvValue,
 } from '../src/server/store.js';
 
 /**
  * Owner-Only, Secret-Free Production Configuration Health Check & Live Verification CLI.
  *
- * Strictly READ-ONLY (zero Firestore writes, zero credential changes, zero test certificates):
+ * Strictly READ-ONLY (zero database writes, zero credential changes, zero test certificates):
  * - Inspects Main Core Admin credential source & scrypt hash format (without displaying hashes)
  * - Inspects Scrap Route PIN configuration status (configured / missing / invalid_format)
  * - Inspects Session signing secret status (configured / missing)
- * - Inspects Firebase / Firestore connectivity (connected / failed)
- * - Optional `--test-admin-password` performs a read-only hidden comparison against Firestore & env
- * - Optional `--test-maker-login` checks exact stored Maker username & verifies a hidden password against Firestore
- * - Optional `--clear-lockouts` safely clears ONLY `auth_rate_limits` cooldown docs (never touches credentials or certificates)
- * - Optional `--url https://your-site.vercel.app [--verify-live]` tests the actual deployed
- *   Vercel production endpoints end-to-end without modifying any certificates or credentials.
+ * - Inspects Supabase PostgreSQL connectivity (connected / failed)
+ * - Optional `--test-admin-password` performs a read-only hidden comparison against Supabase & env
+ * - Optional `--test-maker-login` checks exact stored Maker username & verifies a hidden password against Supabase
+ * - Optional `--clear-lockouts` safely clears ONLY `auth_rate_limits` cooldown rows (never touches credentials or certificates)
+ * - Optional `--url https://your-site.example [--verify-live]` tests deployed
+ *   production endpoints end-to-end without modifying any certificates or credentials.
  *
  * Usage:
  *   npm run check:prod-config
@@ -128,7 +127,7 @@ async function runLiveUrlChecks(origin: string, verifyLive: boolean): Promise<vo
   });
   const status = (await statusRes.json()) as Record<string, unknown>;
 
-  const firebaseConnected = Boolean(health.firestoreConnected);
+  const databaseConnected = Boolean(health.databaseConnected);
   const sessionSecretConfigured = Boolean(health.sessionSecretConfigured);
   const scrapRoutePinStatus =
     typeof status.scrapRoutePinStatus === 'string'
@@ -137,10 +136,10 @@ async function runLiveUrlChecks(origin: string, verifyLive: boolean): Promise<vo
         ? 'configured'
         : 'missing';
 
-  console.log(`Auth Engine Version   : ${String(health.authEngineVersion || 'OUTDATED DEPLOYMENT (pre-2026-04 fix)')}`);
+  console.log(`Auth Engine Version   : ${String(health.authEngineVersion || 'OUTDATED DEPLOYMENT')}`);
   console.log(`Deployment Commit     : ${String(health.deploymentCommit || 'local / not exposed')}`);
-  console.log(`Firebase Connection   : ${firebaseConnected ? 'connected' : 'failed'} (${String(health.storageMode || 'unknown')}, ${String(health.latencyMs ?? '?')}ms)`);
-  console.log(`Session Signing Secret: ${sessionSecretConfigured ? 'configured' : 'missing (using fallback if Firebase connected)'}`);
+  console.log(`Supabase Connection   : ${databaseConnected ? 'connected' : 'failed'} (${String(health.storageMode || 'unknown')}, ${String(health.latencyMs ?? '?')}ms)`);
+  console.log(`Session Signing Secret: ${sessionSecretConfigured ? 'configured' : 'missing (using fallback if Supabase connected)'}`);
   console.log(`Scrap Route PIN       : ${scrapRoutePinStatus}`);
   console.log(`Requires Bootstrap    : ${String(Boolean(status.requiresBootstrap))}`);
   console.log('=========================================================\n');
@@ -203,7 +202,7 @@ async function runLiveUrlChecks(origin: string, verifyLive: boolean): Promise<vo
     console.log(`           - Main Core Admin Hash   : ${String(chObj.mainAdminHashFormat?.status)}`);
     console.log(`           - Scrap Route PIN        : ${String(chObj.scrapRoutePin?.status)}`);
     console.log(`           - Session Signing Secret : ${String(chObj.sessionSigningSecret?.status)}`);
-    console.log(`           - Firebase Connection    : ${String(chObj.firebaseConnection?.status)}`);
+    console.log(`           - Supabase Connection    : ${String(chObj.databaseConnection?.status)}`);
 
     // Snapshot certificate counts before Maker/Scrap Route checks
     const statsBefore = await call('/api/admin/stats', { token: adminToken });
@@ -288,15 +287,14 @@ async function runLiveUrlChecks(origin: string, verifyLive: boolean): Promise<vo
   }
 }
 
-async function runLocalFirestoreConfigCheck(options: {
+async function runLocalSupabaseConfigCheck(options: {
   testAdminPassword: boolean;
   testMakerLogin: boolean;
   clearLockouts: boolean;
 }): Promise<void> {
-  const projectId = normalizeFirestoreEnvValue(process.env.FIREBASE_PROJECT_ID);
-  const databaseId = normalizeFirestoreEnvValue(process.env.FIREBASE_DATABASE_ID) || '(default)';
-  const clientEmail = normalizeFirestoreEnvValue(process.env.FIREBASE_CLIENT_EMAIL);
-  const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim() || '';
+  const url = normalizeSupabaseEnvValue(process.env.SUPABASE_URL);
+  const serviceRoleKey = normalizeSupabaseEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  const schema = normalizeSupabaseEnvValue(process.env.SUPABASE_DB_SCHEMA) || 'public';
 
   const pinStatus = inspectScrapRoutePinEnv();
   const sessionSecret = getSessionSecretStatus();
@@ -307,29 +305,28 @@ async function runLocalFirestoreConfigCheck(options: {
   const makerUserEnvRaw = (process.env.ADMIN_USERNAME || '').trim();
   const makerPassEnvRaw = normalizeEnvSecret(process.env.ADMIN_PASSWORD);
 
-  let firebaseStatus: 'connected' | 'failed' = 'failed';
-  let firebaseDetail = 'Missing FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, or FIREBASE_PRIVATE_KEY';
+  let databaseStatus: 'connected' | 'failed' = 'failed';
+  let databaseDetail = 'Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY';
   let certCount: number | null = null;
-  let activeLockoutDocs: number | null = null;
-  let creds: Awaited<ReturnType<FirestoreRestStore['getCredentials']>> = null;
-  let store: FirestoreRestStore | null = null;
+  let activeLockoutRows: number | null = null;
+  let creds: Awaited<ReturnType<SupabaseStore['getCredentials']>> = null;
+  let store: SupabaseStore | null = null;
 
-  if (projectId && clientEmail && rawPrivateKey) {
-    store = new FirestoreRestStore({
-      projectId,
-      databaseId,
-      clientEmail,
-      privateKey: normalizePrivateKey(rawPrivateKey),
+  if (url && serviceRoleKey) {
+    store = new SupabaseStore({
+      url,
+      serviceRoleKey,
+      schema,
     });
     const ping = await store.ping();
     if (ping.ok) {
-      firebaseStatus = 'connected';
-      firebaseDetail = `${projectId}/${databaseId} (${ping.latencyMs}ms)`;
+      databaseStatus = 'connected';
+      databaseDetail = `${store.databaseHost}/${store.databaseSchema} (${ping.latencyMs}ms)`;
       creds = await store.getCredentials();
       certCount = await store.countCollection('certificates');
-      activeLockoutDocs = await store.countCollection('auth_rate_limits');
+      activeLockoutRows = await store.countCollection('auth_rate_limits');
     } else {
-      firebaseDetail = ping.message;
+      databaseDetail = ping.message;
     }
   }
 
@@ -351,8 +348,8 @@ async function runLocalFirestoreConfigCheck(options: {
     `Deployment Commit                 : ${process.env.VERCEL_GIT_COMMIT_SHA?.trim().slice(0, 7) || 'local / not set'}`
   );
   console.log(
-    `Maker Username (Firestore)        : ${
-      creds?.makerUsername ? creds.makerUsername : 'not found in Firestore'
+    `Maker Username (Supabase)         : ${
+      creds?.makerUsername ? creds.makerUsername : 'not found in Supabase'
     }`
   );
   console.log(
@@ -367,9 +364,9 @@ async function runLocalFirestoreConfigCheck(options: {
   console.log(
     `Main Core Admin Credential Source : ${
       creds?.mainAdminPasswordHash
-        ? 'configured (Firestore admins/primary_credentials)'
+        ? 'configured (Supabase admins/primary_credentials)'
         : mainAdminEnvRaw
-          ? 'configured (env bootstrap pending; Firestore doc absent)'
+          ? 'configured (env bootstrap pending; Supabase row absent)'
           : 'missing'
     }`
   );
@@ -394,7 +391,7 @@ async function runLocalFirestoreConfigCheck(options: {
   console.log(
     `Stale Env Var Override Warning    : ${
       creds && (mainAdminEnvRaw || protectedEnvRaw || makerUserEnvRaw || makerPassEnvRaw)
-        ? 'YES — Vercel auth env vars (ADMIN_USERNAME / ADMIN_PASSWORD / MAIN_ADMIN_PASSWORD) are IGNORED because Firestore admins/primary_credentials is authoritative'
+        ? 'YES — Server auth env vars (ADMIN_USERNAME / ADMIN_PASSWORD / MAIN_ADMIN_PASSWORD) are IGNORED because Supabase admins/primary_credentials is authoritative'
         : 'none'
     }`
   );
@@ -408,13 +405,13 @@ async function runLocalFirestoreConfigCheck(options: {
       sessionSecret.activeFallback !== 'none' ? ` (fallback=${sessionSecret.activeFallback})` : ''
     }`
   );
-  console.log(`Firebase Connection               : ${firebaseStatus} (${firebaseDetail})`);
+  console.log(`Supabase Connection               : ${databaseStatus} (${databaseDetail})`);
   if (creds) {
-    console.log(`Firestore Session Version         : ${creds.sessionVersion}`);
-    console.log(`Firestore Credentials Updated At  : ${creds.updatedAt} (bootstrapped: ${creds.bootstrappedAt})`);
+    console.log(`Supabase Session Version          : ${creds.sessionVersion}`);
+    console.log(`Supabase Credentials Updated At   : ${creds.updatedAt} (bootstrapped: ${creds.bootstrappedAt})`);
   }
-  if (activeLockoutDocs !== null) {
-    console.log(`Active Auth Lockout Records       : ${activeLockoutDocs} (collection: auth_rate_limits)`);
+  if (activeLockoutRows !== null) {
+    console.log(`Active Auth Lockout Records       : ${activeLockoutRows} (table: auth_rate_limits)`);
   }
   if (certCount !== null) {
     console.log(`Existing Certificates (Read-Only) : ${certCount} (untouched)`);
@@ -431,13 +428,13 @@ async function runLocalFirestoreConfigCheck(options: {
         ? verifyPassword(candidatePass, creds.makerPasswordHash)
         : false;
       console.log(
-        `Firestore Maker Username match (${creds.makerUsername}) : ${userMatches ? 'MATCH' : 'DOES NOT MATCH'}`
+        `Supabase Maker Username match (${creds.makerUsername}) : ${userMatches ? 'MATCH' : 'DOES NOT MATCH'}`
       );
       console.log(
-        `Firestore Maker Password Hash match                     : ${passMatches ? 'MATCH' : 'DOES NOT MATCH'}`
+        `Supabase Maker Password Hash match                    : ${passMatches ? 'MATCH' : 'DOES NOT MATCH'}`
       );
     } else {
-      console.log('Firestore admins/primary_credentials : NOT FOUND');
+      console.log('Supabase admins/primary_credentials : NOT FOUND');
     }
     if (makerUserEnvRaw || makerPassEnvRaw) {
       const envPassMatches = makerPassEnvRaw
@@ -446,10 +443,10 @@ async function runLocalFirestoreConfigCheck(options: {
           : timingSafeStringEqual(candidatePass, makerPassEnvRaw)
         : false;
       console.log(
-        `Local ADMIN_USERNAME env var (ignored if Firestore exists) : ${makerUserEnvRaw || '(not set)'}`
+        `Local ADMIN_USERNAME env var (ignored if Supabase exists) : ${makerUserEnvRaw || '(not set)'}`
       );
       console.log(
-        `Local ADMIN_PASSWORD env var match (ignored if Firestore)  : ${makerPassEnvRaw ? (envPassMatches ? 'MATCH' : 'DOES NOT MATCH') : 'not set'}`
+        `Local ADMIN_PASSWORD env var match (ignored if Supabase)  : ${makerPassEnvRaw ? (envPassMatches ? 'MATCH' : 'DOES NOT MATCH') : 'not set'}`
       );
     }
     console.log('\nRead-only Maker check complete. Zero database records or credentials were modified.\n');
@@ -458,27 +455,27 @@ async function runLocalFirestoreConfigCheck(options: {
   if (options.testAdminPassword) {
     const candidate = await promptHidden('Enter intended Main Core Admin password for read-only match check (hidden): ');
     if (creds?.mainAdminPasswordHash) {
-      const matchesFirestore = verifyPassword(candidate, creds.mainAdminPasswordHash);
+      const matchesDb = verifyPassword(candidate, creds.mainAdminPasswordHash);
       console.log(
-        `Firestore admins/primary_credentials.mainAdminPasswordHash match : ${matchesFirestore ? 'MATCH' : 'DOES NOT MATCH'}`
+        `Supabase admins/primary_credentials.mainAdminPasswordHash match : ${matchesDb ? 'MATCH' : 'DOES NOT MATCH'}`
       );
     } else {
-      console.log('Firestore admins/primary_credentials.mainAdminPasswordHash match : N/A (document not found)');
+      console.log('Supabase admins/primary_credentials.mainAdminPasswordHash match : N/A (row not found)');
     }
     if (mainAdminEnvRaw) {
       const matchesEnv = mainAdminEnvRaw.startsWith('scrypt$')
         ? verifyPassword(candidate, mainAdminEnvRaw)
         : timingSafeStringEqual(candidate, mainAdminEnvRaw);
       console.log(
-        `Local MAIN_ADMIN_PASSWORD env var match (ignored if Firestore exists): ${matchesEnv ? 'MATCH' : 'DOES NOT MATCH'}`
+        `Local MAIN_ADMIN_PASSWORD env var match (ignored if Supabase exists): ${matchesEnv ? 'MATCH' : 'DOES NOT MATCH'}`
       );
     }
     console.log('\nRead-only check complete. Zero database records or credentials were modified.\n');
   }
 
   if (options.clearLockouts) {
-    if (!store || firebaseStatus !== 'connected') {
-      throw new Error('Cannot clear lockouts: Firestore is not connected in this environment.');
+    if (!store || databaseStatus !== 'connected') {
+      throw new Error('Cannot clear lockouts: Supabase PostgreSQL is not connected in this environment.');
     }
     const beforeCerts = certCount ?? (await store.countCollection('certificates'));
     const cleared = await store.clearAuthRateLimits();
@@ -504,7 +501,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  await runLocalFirestoreConfigCheck({ testAdminPassword, testMakerLogin, clearLockouts });
+  await runLocalSupabaseConfigCheck({ testAdminPassword, testMakerLogin, clearLockouts });
 }
 
 main().catch((err) => {

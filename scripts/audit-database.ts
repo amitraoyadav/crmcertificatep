@@ -7,47 +7,47 @@ import { runReadOnlyIntegrityAudit } from '../src/server/integrity.js';
 dotenv.config();
 
 async function main(): Promise<void> {
-  const requireFirestore = process.argv.includes('--require-firestore');
+  const requireSupabase = process.argv.includes('--require-supabase');
   const rootDir = process.cwd();
 
-  // 1. Verify zero-trust firestore.rules lock
-  const rulesPath = path.join(rootDir, 'firestore.rules');
-  if (!fs.existsSync(rulesPath)) {
-    console.error('[FAIL] firestore.rules file is missing.');
+  // 1. Verify Supabase SQL migration enforces RLS default-deny
+  const migrationPath = path.join(rootDir, 'supabase', 'migrations', '001_initial_schema.sql');
+  if (!fs.existsSync(migrationPath)) {
+    console.error('[FAIL] supabase/migrations/001_initial_schema.sql file is missing.');
     process.exit(1);
   }
-  const rulesText = fs.readFileSync(rulesPath, 'utf8');
-  if (!/allow\s+read\s*,\s*write\s*:\s*if\s+false\s*;/.test(rulesText)) {
-    console.error('[FAIL] firestore.rules does not enforce strict zero-trust `allow read, write: if false;`.');
+  const sqlText = fs.readFileSync(migrationPath, 'utf8');
+  if (!/ENABLE\s+ROW\s+LEVEL\s+SECURITY/i.test(sqlText) || !/REVOKE\s+ALL[\s\S]*anon[\s\S]*authenticated/i.test(sqlText)) {
+    console.error('[FAIL] Migration must enable RLS and revoke access from anon/authenticated roles.');
     process.exit(1);
   }
-  console.log('✓ firestore.rules zero-trust client lock verified (`allow read, write: if false;`).');
+  console.log('✓ supabase/migrations/001_initial_schema.sql RLS default-deny lock verified.');
 
   // 2. Check environment configuration (strictly secret-free presence check)
-  const hasProject = Boolean(process.env.FIREBASE_PROJECT_ID?.trim());
-  const hasEmail = Boolean(process.env.FIREBASE_CLIENT_EMAIL?.trim());
-  const hasKey = Boolean(process.env.FIREBASE_PRIVATE_KEY?.trim());
+  const hasUrl = Boolean(process.env.SUPABASE_URL?.trim());
+  const hasServiceRoleKey = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY?.trim());
+  const hasSchema = Boolean(process.env.SUPABASE_DB_SCHEMA?.trim());
   const hasSessionSecret = Boolean(process.env.ADMIN_SESSION_SECRET?.trim());
   const hasScrapRoutePin = Boolean(process.env.SCRAP_ROUTE_PIN?.trim());
   const hasCronSecret = Boolean(process.env.CRON_SECRET?.trim());
 
   console.log('\n=== SECRET-FREE ENVIRONMENT INVENTORY ===');
-  console.log(`FIREBASE_PROJECT_ID:        ${hasProject ? 'CONFIGURED' : 'MISSING'}`);
-  console.log(`FIREBASE_CLIENT_EMAIL:      ${hasEmail ? 'CONFIGURED' : 'MISSING'}`);
-  console.log(`FIREBASE_PRIVATE_KEY:       ${hasKey ? 'CONFIGURED' : 'MISSING'}`);
+  console.log(`SUPABASE_URL:               ${hasUrl ? 'CONFIGURED' : 'MISSING'}`);
+  console.log(`SUPABASE_SERVICE_ROLE_KEY:  ${hasServiceRoleKey ? 'CONFIGURED' : 'MISSING'}`);
+  console.log(`SUPABASE_DB_SCHEMA:         ${hasSchema ? process.env.SUPABASE_DB_SCHEMA?.trim() : 'public (default)'}`);
   console.log(`ADMIN_SESSION_SECRET:       ${hasSessionSecret ? 'CONFIGURED' : 'MISSING'}`);
   console.log(`SCRAP_ROUTE_PIN:            ${hasScrapRoutePin ? 'CONFIGURED' : 'MISSING'}`);
   console.log(`CRON_SECRET:                ${hasCronSecret ? 'CONFIGURED' : 'MISSING'}`);
 
-  if (!hasProject || !hasEmail || !hasKey) {
+  if (!hasUrl || !hasServiceRoleKey) {
     console.log(
-      '\nℹ Firestore production credentials are not configured in this shell environment (FIREBASE_PROJECT_ID / FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY).'
+      '\nℹ Supabase production credentials are not configured in this shell environment (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).'
     );
     console.log(
-      '  No database was modified. Run `npm run audit:db -- --require-firestore` with production env vars loaded to audit live Firestore counts and integrity.'
+      '  No database was modified. Run `npm run audit:db -- --require-supabase` with production env vars loaded to audit live Supabase counts and integrity.'
     );
-    if (requireFirestore) {
-      console.error('[FAIL] --require-firestore was specified, but Firestore credentials are missing.');
+    if (requireSupabase) {
+      console.error('[FAIL] --require-supabase was specified, but Supabase credentials are missing.');
       process.exit(1);
     }
     return;
@@ -55,17 +55,17 @@ async function main(): Promise<void> {
 
   // 3. Strictly READ-ONLY connection & integrity audit
   const store = getStore();
-  if (store.mode !== 'firestore') {
-    console.error(`[FAIL] Expected store.mode="firestore", received "${store.mode}".`);
+  if (store.mode !== 'supabase') {
+    console.error(`[FAIL] Expected store.mode="supabase", received "${store.mode}".`);
     process.exit(1);
   }
 
   const report = await runReadOnlyIntegrityAudit(store);
 
-  console.log('\n=== READ-ONLY PRODUCTION FIRESTORE INTEGRITY AUDIT ===');
+  console.log('\n=== READ-ONLY PRODUCTION SUPABASE INTEGRITY AUDIT ===');
   console.log(`Audited At:                 ${report.auditedAt}`);
-  console.log(`Firestore Project / DB:     ${report.firestoreProjectId} / ${report.firestoreDatabaseId}`);
-  console.log(`Firestore Connected:        ${report.firestoreConnected}`);
+  console.log(`Supabase Host / Schema:     ${report.databaseHost} / ${report.databaseSchema}`);
+  console.log(`Database Connected:         ${report.databaseConnected}`);
   console.log(`Total Certificates:         ${report.counts.totalCertificates}`);
   console.log(`  - Parivahan Scrappers:    ${report.counts.parivahanCertificates}`);
   console.log(`  - Scrap Route:            ${report.counts.scrapRouteCertificates}`);
@@ -93,12 +93,12 @@ async function main(): Promise<void> {
     }
   }
 
-  if (!report.firestoreConnected || !report.healthy) {
+  if (!report.databaseConnected || !report.healthy) {
     console.error('\n[FAIL] Database audit detected connectivity failure or critical integrity discrepancies.');
     process.exit(1);
   }
 
-  console.log('\n✓ Read-only Firestore audit PASSED with 0 critical discrepancies and 0 writes.\n');
+  console.log('\n✓ Read-only Supabase PostgreSQL audit PASSED with 0 critical discrepancies and 0 writes.\n');
 }
 
 main().catch((err) => {

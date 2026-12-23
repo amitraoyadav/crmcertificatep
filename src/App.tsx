@@ -204,7 +204,7 @@ export default function App() {
       setPreviewCert((prev) => (prev?.id === cert.id ? null : prev));
       setEditingCert((prev) => (prev?.id === cert.id ? null : prev));
       setMakerNotice(
-        `Certificate ${cert.certificateNumber} has been archived from active records. Its full record remains preserved in Firestore for Main Core Admin restoration and its certificate number remains permanently reserved.`
+        `Certificate ${cert.certificateNumber} has been archived from active records. Its full record remains preserved in Supabase PostgreSQL for Main Core Admin restoration and its certificate number remains permanently reserved.`
       );
       await loadRecentForMaker();
     },

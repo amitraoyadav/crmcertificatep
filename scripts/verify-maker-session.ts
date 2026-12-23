@@ -3,13 +3,13 @@ import http from 'node:http';
 import readline from 'node:readline';
 import { Writable } from 'node:stream';
 import { createApiApp } from '../src/server/app.js';
-import { FirestoreRestStore, normalizePrivateKey, resetStoreForTesting } from '../src/server/store.js';
+import { SupabaseStore, normalizeSupabaseEnvValue, resetStoreForTesting } from '../src/server/store.js';
 
 /**
- * Live Production / Firebase Maker Session & Next-Numbers Verification CLI.
+ * Live Production / Supabase Maker Session & Next-Numbers Verification CLI.
  *
- * Non-destructive by default (does NOT write any test certificates to production Firestore!):
- * - Verifies Maker login against live Firestore or a live Vercel URL (--url https://...).
+ * Non-destructive by default (does NOT write any test certificates to production Supabase!):
+ * - Verifies Maker login against live Supabase PostgreSQL or a live URL (--url https://...).
  * - Verifies ps_session cookie attributes (HttpOnly, Secure, SameSite=None, Path=/).
  * - Verifies cookie-only session validation across GET /api/auth/status,
  *   GET /api/certificates/next-numbers (3 refreshes with zero extra reservations),
@@ -20,7 +20,7 @@ import { FirestoreRestStore, normalizePrivateKey, resetStoreForTesting } from '.
  *
  * Usage:
  *   npm run verify:maker-session
- *   npm run verify:maker-session -- --url https://your-deployment.vercel.app
+ *   npm run verify:maker-session -- --url https://your-deployment.example
  */
 
 function promptLine(promptText: string): Promise<string> {
@@ -62,38 +62,36 @@ async function main(): Promise<void> {
   const liveUrl = getArgValue('--url');
   let origin = liveUrl || '';
   let server: http.Server | null = null;
-  let fsStore: FirestoreRestStore | null = null;
+  let sbStore: SupabaseStore | null = null;
   let beforeCertCount: number | null = null;
   let beforeReserved: { certCount: number; regCount: number } | null = null;
 
   if (!liveUrl) {
-    const projectId = process.env.FIREBASE_PROJECT_ID?.trim() || '';
-    const databaseId = process.env.FIREBASE_DATABASE_ID?.trim() || '(default)';
-    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim() || '';
-    const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim() || '';
+    const url = normalizeSupabaseEnvValue(process.env.SUPABASE_URL);
+    const serviceRoleKey = normalizeSupabaseEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
+    const schema = normalizeSupabaseEnvValue(process.env.SUPABASE_DB_SCHEMA) || 'public';
 
-    if (!projectId || !clientEmail || !rawPrivateKey) {
+    if (!url || !serviceRoleKey) {
       console.error(
-        '\n[FAILED] Provide --url https://your-site.vercel.app OR export FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY.\n'
+        '\n[FAILED] Provide --url https://your-site.example OR export SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.\n'
       );
       process.exit(1);
     }
 
-    fsStore = new FirestoreRestStore({
-      projectId,
-      databaseId,
-      clientEmail,
-      privateKey: normalizePrivateKey(rawPrivateKey),
+    sbStore = new SupabaseStore({
+      url,
+      serviceRoleKey,
+      schema,
     });
 
-    const ping = await fsStore.ping();
+    const ping = await sbStore.ping();
     if (!ping.ok) {
-      console.error(`\n[FAILED] Firestore connectivity failed: ${ping.message}\n`);
+      console.error(`\n[FAILED] Supabase connectivity failed: ${ping.message}\n`);
       process.exit(1);
     }
 
-    beforeCertCount = await fsStore.countCollection('certificates');
-    beforeReserved = await fsStore.getReservedCounts();
+    beforeCertCount = await sbStore.countCollection('certificates');
+    beforeReserved = await sbStore.getReservedCounts();
 
     resetStoreForTesting();
     const app = createApiApp();
@@ -108,7 +106,7 @@ async function main(): Promise<void> {
 
   console.log('\nParivahan Scrappers — Live Maker Session & Next-Numbers Verification');
   console.log('====================================================================');
-  console.log(`Target Origin : ${liveUrl ? liveUrl : `Local API -> Firebase (${process.env.FIREBASE_PROJECT_ID})`}`);
+  console.log(`Target Origin : ${liveUrl ? liveUrl : `Local API -> Supabase (${sbStore?.databaseHost})`}`);
   if (beforeCertCount !== null && beforeReserved !== null) {
     console.log(`Certificates  : ${beforeCertCount} (non-destructive check; zero records written)`);
     console.log(`Reserved Nos  : ${beforeReserved.certCount} certs / ${beforeReserved.regCount} regs\n`);
@@ -202,9 +200,9 @@ async function main(): Promise<void> {
     console.log('[PASSED] 6. Logout revoked session server-side (cookie & bearer both rejected with 401)');
 
     // 7. Verify zero reservations or certificates were altered
-    if (fsStore && beforeCertCount !== null && beforeReserved !== null) {
-      const afterCertCount = await fsStore.countCollection('certificates');
-      const afterReserved = await fsStore.getReservedCounts();
+    if (sbStore && beforeCertCount !== null && beforeReserved !== null) {
+      const afterCertCount = await sbStore.countCollection('certificates');
+      const afterReserved = await sbStore.getReservedCounts();
       if (
         afterCertCount !== beforeCertCount ||
         afterReserved.certCount !== beforeReserved.certCount ||
@@ -213,7 +211,7 @@ async function main(): Promise<void> {
         throw new Error('Certificate or reservation count changed unexpectedly during read-only check');
       }
       console.log(
-        `[PASSED] 7. Production Firestore untouched (${afterCertCount} certs, ${afterReserved.certCount} reserved numbers)\n`
+        `[PASSED] 7. Production Supabase untouched (${afterCertCount} certs, ${afterReserved.certCount} reserved numbers)\n`
       );
     } else {
       console.log('[PASSED] 7. Live deployment Maker session workflow verified end-to-end.\n');

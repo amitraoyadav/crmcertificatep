@@ -23,6 +23,9 @@ export interface CertificateCoreFields {
   make: string;
   model: string;
   manufactureYear: number;
+  vehicleType?: string;
+  vehicleCondition?: string;
+  city?: string;
   chassisNumber: string;
   engineNumber: string;
   unhideChassisEngine?: boolean;
@@ -152,6 +155,9 @@ export interface CertificateRecord {
   make: string;
   model: string;
   manufactureYear: number;
+  vehicleType?: string;
+  vehicleCondition?: string;
+  city?: string;
   chassisNumber: string;
   engineNumber: string;
   unhideChassisEngine: boolean;
@@ -214,6 +220,9 @@ export interface CreateCertificateInput {
   make: string;
   model: string;
   manufactureYear: number;
+  vehicleType?: string;
+  vehicleCondition?: string;
+  city?: string;
   chassisNumber: string;
   engineNumber: string;
   unhideChassisEngine?: boolean;
@@ -366,10 +375,10 @@ export interface DatabaseIntegrityReport {
   auditedAt: string;
   readOnly: true;
   healthy: boolean;
-  storageMode: 'firestore' | 'staging_memory' | 'firestore_unconfigured';
-  firestoreConnected: boolean;
-  firestoreProjectId: string | null;
-  firestoreDatabaseId: string | null;
+  storageMode: 'supabase' | 'staging_memory' | 'supabase_unconfigured';
+  databaseConnected: boolean;
+  databaseHost: string | null;
+  databaseSchema: string | null;
   counts: {
     totalCertificates: number;
     parivahanCertificates: number;
@@ -402,9 +411,9 @@ export interface DatabaseIntegrityReport {
   };
   lastIntegrityAuditAt: string;
   discrepancies: IntegrityDiscrepancy[];
-  firebasePlanNotes: {
-    managedScheduledBackupsRequireBlaze: true;
-    pitrRequiresBlaze: true;
+  databasePlanNotes: {
+    rlsEnabled: true;
+    sequentialNumbering: 'postgresql_sequences';
     activeProtectionStrategy: string;
   };
 }
@@ -502,7 +511,7 @@ export interface DashboardStats {
   lastBackupAt: string | null;
   driveSyncedCount: number;
   driveFailedCount: number;
-  storageMode: 'firestore' | 'staging_memory' | 'firestore_unconfigured';
+  storageMode: 'supabase' | 'staging_memory' | 'supabase_unconfigured';
 }
 
 export interface AdminConfigHealth {
@@ -513,7 +522,7 @@ export interface AdminConfigHealth {
   mainAdminCredentialSource: {
     status: 'configured' | 'missing';
     authoritativeSource:
-      | 'firestore_admins_primary_credentials'
+      | 'supabase_admins_primary_credentials'
       | 'env_bootstrap_pending'
       | 'unconfigured';
     mainAdminEnvVarSet: boolean;
@@ -542,14 +551,14 @@ export interface AdminConfigHealth {
   };
   sessionSigningSecret: {
     status: 'configured' | 'missing';
-    activeFallback: 'none' | 'firebase_service_account_hmac' | 'ephemeral_dev_only';
+    activeFallback: 'none' | 'supabase_service_role_hmac' | 'ephemeral_dev_only';
   };
   cronBackupSecretConfigured?: boolean;
-  firebaseConnection: {
+  databaseConnection: {
     status: 'connected' | 'failed';
-    storageMode: 'firestore' | 'staging_memory' | 'firestore_unconfigured';
-    projectId: string | null;
-    databaseId: string | null;
+    storageMode: 'supabase' | 'staging_memory' | 'supabase_unconfigured';
+    databaseHost: string | null;
+    databaseSchema: string | null;
     latencyMs: number;
     message: string;
   };
@@ -558,10 +567,10 @@ export interface AdminConfigHealth {
 export interface AuthStatusResponse {
   requiresBootstrap: boolean;
   envConfigured: boolean;
-  storageMode: 'firestore' | 'staging_memory' | 'firestore_unconfigured';
-  missingFirestoreEnvVars?: string[];
-  firestoreProjectId: string | null;
-  firestoreDatabaseId: string | null;
+  storageMode: 'supabase' | 'staging_memory' | 'supabase_unconfigured';
+  missingDatabaseEnvVars?: string[];
+  databaseHost: string | null;
+  databaseSchema: string | null;
   session: SessionInfo | null;
   scrapRoutePinConfigured?: boolean;
   scrapRoutePinStatus?: 'configured' | 'missing' | 'invalid_format';

@@ -73,6 +73,9 @@ function createInitialForm(): CreateCertificateInput {
     make: '',
     model: '',
     manufactureYear: 2012,
+    vehicleType: '',
+    vehicleCondition: '',
+    city: '',
     chassisNumber: '',
     engineNumber: '',
     unhideChassisEngine: false,
@@ -437,10 +440,10 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
         idempotencyKeyRef.current
       );
 
-      // Authoritative persistence & Firestore read-back confirmed!
+      // Authoritative persistence & Supabase PostgreSQL read-back confirmed!
       onCertificateCreated(result.certificate);
 
-      // Automatically generate, open in a new tab, and download the official PDF strictly from saved Firestore record
+      // Automatically generate, open in a new tab, and download the official PDF strictly from saved database record
       let pdfMeta: {
         pdfFileName?: string;
         pdfBlobUrl?: string;
@@ -706,7 +709,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
               </p>
               {lastIssued.pdfFailed ? (
                 <p className="text-xs text-amber-800 mt-1">
-                  The certificate is safely stored in Firestore, but automatic PDF export encountered an error. Use{' '}
+                  The certificate is safely stored in Supabase PostgreSQL, but automatic PDF export encountered an error. Use{' '}
                   <strong>Download PDF</strong> or <strong>Preview &amp; QR</strong> below.
                 </p>
               ) : lastIssued.popupBlocked ? (
@@ -825,9 +828,9 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
             <div className="mt-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs leading-relaxed wrap-safe">
               <strong>Server Environment Variable Missing:</strong>{' '}
               <code className="font-mono">SCRAP_ROUTE_PIN</code> is not configured on this deployment.
-              Add <code className="font-mono">SCRAP_ROUTE_PIN</code> in{' '}
-              <strong>Vercel &rarr; Project Settings &rarr; Environment Variables (Production)</strong>{' '}
-              and trigger a fresh redeploy. (This is a server configuration issue, not an incorrect PIN.)
+              Add <code className="font-mono">SCRAP_ROUTE_PIN</code> in your{' '}
+              <strong>server environment variables</strong> and trigger a fresh redeploy. (This is a
+              server configuration issue, not an incorrect PIN.)
             </div>
           )}
 
@@ -835,7 +838,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
             <div className="mt-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs leading-relaxed wrap-safe">
               <strong>Server Configuration Format Error:</strong>{' '}
               <code className="font-mono">SCRAP_ROUTE_PIN</code> is set to an invalid hash format.
-              Update it in Vercel Environment Variables (Production) to a plain PIN or valid salted{' '}
+              Update it in your server environment variables to a plain PIN or valid salted{' '}
               <code className="font-mono">scrypt$salt$key</code> hash and redeploy.
             </div>
           )}
@@ -1174,6 +1177,48 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
               )}
             </div>
 
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Vehicle Type <span className="text-slate-400">(Optional)</span>
+              </label>
+              <input
+                type="text"
+                value={form.vehicleType ?? ''}
+                onChange={(e) => updateField('vehicleType', e.target.value)}
+                placeholder="e.g., Car, Two-Wheeler, LMV"
+                maxLength={60}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#059669]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Vehicle Condition <span className="text-slate-400">(Optional)</span>
+              </label>
+              <input
+                type="text"
+                value={form.vehicleCondition ?? ''}
+                onChange={(e) => updateField('vehicleCondition', e.target.value)}
+                placeholder="e.g., ELV / Scrap, Damaged"
+                maxLength={80}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#059669]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                City <span className="text-slate-400">(Optional)</span>
+              </label>
+              <input
+                type="text"
+                value={form.city ?? ''}
+                onChange={(e) => updateField('city', e.target.value)}
+                placeholder="e.g., New Delhi, Jaipur"
+                maxLength={100}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#059669]"
+              />
+            </div>
+
             {/* Chassis & Engine Unhide Toggle */}
             <div className="sm:col-span-2 lg:col-span-3">
               <label className="flex items-start gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer hover:bg-slate-100/70 transition-colors">
@@ -1232,7 +1277,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
                   Registration number{' '}
                   <span className="font-mono font-bold">{duplicateMatch.displayRegNumber}</span>{' '}
                   (normalized key <span className="font-mono">{duplicateMatch.normalizedRegNumber}</span>) is
-                  permanently linked to an existing certificate in Firestore. A single vehicle
+                  permanently linked to an existing certificate in Supabase PostgreSQL. A single vehicle
                   registration number cannot automatically receive multiple scrapping certificates.
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 p-3 rounded-lg bg-white border border-amber-200 mt-2">
@@ -1355,7 +1400,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
         <div className="pt-6 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 min-w-0">
           <p className="text-xs text-slate-500 leading-relaxed min-w-0">
             Issuance computes a canonical SHA-256 digest, verifies registration uniqueness
-            atomically, confirms Firestore read-back, and prevents duplicate commits via
+            atomically, confirms PostgreSQL read-back, and prevents duplicate commits via
             idempotency protection.
           </p>
           <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto sm:justify-end shrink-0">

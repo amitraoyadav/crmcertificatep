@@ -25,6 +25,9 @@ export function extractCertificateCoreFields(cert: CertificateRecord): Certifica
     make: cert.make,
     model: cert.model,
     manufactureYear: cert.manufactureYear,
+    ...(cert.vehicleType !== undefined ? { vehicleType: cert.vehicleType } : {}),
+    ...(cert.vehicleCondition !== undefined ? { vehicleCondition: cert.vehicleCondition } : {}),
+    ...(cert.city !== undefined ? { city: cert.city } : {}),
     chassisNumber: cert.chassisNumber,
     engineNumber: cert.engineNumber,
     unhideChassisEngine: cert.unhideChassisEngine,
@@ -46,6 +49,9 @@ const CERTIFICATE_CORE_KEYS: Array<keyof CertificateCoreFields> = [
   'make',
   'model',
   'manufactureYear',
+  'vehicleType',
+  'vehicleCondition',
+  'city',
   'chassisNumber',
   'engineNumber',
   'unhideChassisEngine',
@@ -352,7 +358,7 @@ export async function runReadOnlyIntegrityAudit(
       });
     }
 
-    // 7. Missing Drive PDF detection (NEVER deletes or modifies Firestore record)
+    // 7. Missing Drive PDF detection (NEVER deletes or modifies database record)
     if (cert.driveSyncStatus === 'FAILED') {
       missingDrivePdfs++;
       discrepancies.push({
@@ -360,7 +366,7 @@ export async function runReadOnlyIntegrityAudit(
         code: 'MISSING_DRIVE_PDF',
         certificateId: cert.id,
         certificateNumber: normalizedCertNo,
-        message: `Google Drive PDF copy failed for ${normalizedCertNo}. Authoritative Firestore record is intact and PDF can be regenerated anytime.`,
+        message: `Google Drive PDF copy failed for ${normalizedCertNo}. Authoritative Supabase record is intact and PDF can be regenerated anytime.`,
         details: cert.driveLastError,
       });
     }
@@ -443,9 +449,9 @@ export async function runReadOnlyIntegrityAudit(
     readOnly: true,
     healthy,
     storageMode: store.mode,
-    firestoreConnected: probe.ok,
-    firestoreProjectId: store.projectId,
-    firestoreDatabaseId: store.databaseId,
+    databaseConnected: probe.ok,
+    databaseHost: store.databaseHost,
+    databaseSchema: store.databaseSchema,
     counts: {
       totalCertificates: certs.length,
       parivahanCertificates,
@@ -478,11 +484,11 @@ export async function runReadOnlyIntegrityAudit(
     },
     lastIntegrityAuditAt: auditedAt,
     discrepancies,
-    firebasePlanNotes: {
-      managedScheduledBackupsRequireBlaze: true,
-      pitrRequiresBlaze: true,
+    databasePlanNotes: {
+      rlsEnabled: true,
+      sequentialNumbering: 'postgresql_sequences',
       activeProtectionStrategy:
-        'Verified daily automated backups via Vercel Cron (/api/cron/backup) + chunked gzipped SHA-256 Firestore snapshots (covering certificates, numbering ledgers, vehicle registration registry, version history, audit logs, and PDF references) + owner JSON export & isolated 6-dimension staging restore verification (compatible with Firebase Spark free plan without upgrading billing).',
+        'Supabase PostgreSQL with strict Row Level Security (default-deny for anon/authenticated), server-side service_role access only, sequential PostgreSQL sequences inside atomic RPC transactions, plus gzipped SHA-256 backup snapshots & 6-dimension staging restore verification.',
     },
   };
 }
@@ -618,7 +624,7 @@ export async function verifyBackupInStaging(
   }
   if (missingCertificateNumbersInStaging > 0) {
     warnings.push(
-      `${missingCertificateNumbersInStaging} certificate number(s) exist in live Firestore that were issued after this backup snapshot.`
+      `${missingCertificateNumbersInStaging} certificate number(s) exist in live Supabase PostgreSQL that were issued after this backup snapshot.`
     );
   }
 

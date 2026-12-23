@@ -21,10 +21,9 @@ import {
   buildImmutablePdfStoragePath,
   computeCanonicalHashV2,
   computeSha256,
+  generateCertificateUuid,
   generateQrToken,
   verifyCertificateCanonicalHash,
-  generateRandomCertificateNumber,
-  generateRandomScrappingRegNumber,
   generateRecordId,
   getSessionSecretStatus,
   hashPassword,
@@ -69,7 +68,7 @@ const SESSION_COOKIE_NAME = 'ps_session';
 const SCRAP_ROUTE_COOKIE_NAME = 'ps_sr_auth';
 const SCRAP_ROUTE_AUTH_TTL_SECONDS = 2 * 60 * 60; // 2 hours
 const REMEMBER_ME_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
-export const AUTH_ENGINE_VERSION = '2026-04-firestore-scrypt-v2';
+export const AUTH_ENGINE_VERSION = '2026-12-supabase-scrypt-v3';
 
 const VALID_ID_PROOFS = new Set<IdProofType>([
   '',
@@ -140,8 +139,8 @@ function hasAnyEnvPasswordConfigured(): boolean {
 type AuthDiagnosticCode =
   | 'INCORRECT_USERNAME'
   | 'INCORRECT_PASSWORD'
-  | 'MISSING_FIRESTORE_CREDENTIALS'
-  | 'FIREBASE_CONNECTION_FAILURE'
+  | 'MISSING_DATABASE_CREDENTIALS'
+  | 'DATABASE_CONNECTION_FAILURE'
   | 'INVALID_PASSWORD_HASH_FORMAT'
   | 'SESSION_CREATION_FAILURE';
 
@@ -150,7 +149,7 @@ type SystemDiagnosticCode =
   | 'SESSION_VALIDATION_FAILED'
   | 'SESSION_VERSION_MISMATCH'
   | 'NEXT_NUMBER_API_FAILURE'
-  | 'FIRESTORE_READ_FAILURE'
+  | 'DATABASE_READ_FAILURE'
   | 'CERTIFICATE_RESERVATION_FAILURE'
   | 'CERTIFICATE_SAVE_FAILURE'
   | 'PDF_GENERATION_FAILURE'
@@ -172,12 +171,12 @@ function sanitizeDiagnosticDetail(detail: string | undefined): string | undefine
 function logAuthDiagnostic(params: {
   role: UserRole;
   code: AuthDiagnosticCode;
-  source?: 'firestore' | 'env' | 'env_bootstrap' | 'none';
+  source?: 'supabase' | 'env' | 'env_bootstrap' | 'none';
   ip: string;
   detail?: string;
   storageMode?: string;
-  projectId?: string | null;
-  databaseId?: string | null;
+  databaseHost?: string | null;
+  databaseSchema?: string | null;
   sessionVersion?: number;
   credentialsUpdatedAt?: string;
   staleEnvOverridePresent?: boolean;
@@ -191,8 +190,8 @@ function logAuthDiagnostic(params: {
     source: params.source ?? 'none',
     ip: params.ip,
     ...(params.storageMode ? { storageMode: params.storageMode } : {}),
-    ...(params.projectId ? { projectId: params.projectId } : {}),
-    ...(params.databaseId ? { databaseId: params.databaseId } : {}),
+    ...(params.databaseHost ? { databaseHost: params.databaseHost } : {}),
+    ...(params.databaseSchema ? { databaseSchema: params.databaseSchema } : {}),
     ...(typeof params.sessionVersion === 'number' ? { sessionVersion: params.sessionVersion } : {}),
     ...(params.credentialsUpdatedAt ? { credentialsUpdatedAt: params.credentialsUpdatedAt } : {}),
     ...(typeof params.staleEnvOverridePresent === 'boolean'
@@ -239,15 +238,15 @@ function convertEnvSecretToScryptHash(rawEnv: string, varName: string): { ok: tr
 
 type AuthoritativeCredentialsResult =
   | { ok: true; creds: StoredCredentials | null; bootstrappedFromEnv: boolean }
-  | { ok: false; code: 'FIREBASE_CONNECTION_FAILURE' | 'INVALID_PASSWORD_HASH_FORMAT'; detail: string };
+  | { ok: false; code: 'DATABASE_CONNECTION_FAILURE' | 'INVALID_PASSWORD_HASH_FORMAT'; detail: string };
 
 /**
- * Single source of truth for Maker authentication:
- * 1. Firestore `admins/primary_credentials` is authoritative whenever present.
+ * Single source of truth for Maker & Main Core Admin authentication:
+ * 1. Supabase `admins` row (`primary_credentials`) is authoritative whenever present.
  * 2. Environment variables (`ADMIN_PASSWORD`, `MAIN_ADMIN_PASSWORD`, etc.) are used ONLY
- *    for one-time initial bootstrap when `admins/primary_credentials` does not yet exist.
+ *    for one-time initial bootstrap when `primary_credentials` does not yet exist.
  * 3. Bootstrap uses atomic `createCredentialsIfAbsent` so it can NEVER overwrite an existing
- *    valid Firestore credentials document, and stale env vars can NEVER override Firestore.
+ *    valid credentials record, and stale env vars can NEVER override Supabase.
  */
 async function resolveAuthoritativeCredentials(
   store: RegistryStore
@@ -258,7 +257,7 @@ async function resolveAuthoritativeCredentials(
   } catch (err) {
     return {
       ok: false,
-      code: 'FIREBASE_CONNECTION_FAILURE',
+      code: 'DATABASE_CONNECTION_FAILURE',
       detail: err instanceof Error ? err.message : 'Unable to read admins/primary_credentials',
     };
   }
@@ -267,9 +266,9 @@ async function resolveAuthoritativeCredentials(
     return { ok: true, creds: existing, bootstrappedFromEnv: false };
   }
 
-  // No Firestore credentials document exists yet.
+  // No Supabase credentials row exists yet.
   // If env credentials are provided and storage is writable, perform a one-time atomic seed.
-  if (store.mode === 'firestore_unconfigured' || !hasEnvCredentialsConfigured()) {
+  if (store.mode === 'supabase_unconfigured' || !hasEnvCredentialsConfigured()) {
     return { ok: true, creds: null, bootstrappedFromEnv: false };
   }
 
@@ -322,18 +321,18 @@ async function resolveAuthoritativeCredentials(
         actor: 'system-bootstrap',
         actorRole: 'main_admin',
         action: 'BOOTSTRAP_SECURITY',
-        reason: 'One-time initial credentials seeded into Firestore from server environment variables',
+        reason: 'One-time initial credentials seeded into Supabase PostgreSQL from server environment variables',
       });
       return { ok: true, creds: seedCreds, bootstrappedFromEnv: true };
     }
-    // Another concurrent request created the document first; read the authoritative doc
+    // Another concurrent request created the row first; read the authoritative row
     const reloaded = await store.getCredentials();
     return { ok: true, creds: reloaded, bootstrappedFromEnv: false };
   } catch (err) {
     return {
       ok: false,
-      code: 'FIREBASE_CONNECTION_FAILURE',
-      detail: err instanceof Error ? err.message : 'Failed to initialize credentials in Firestore',
+      code: 'DATABASE_CONNECTION_FAILURE',
+      detail: err instanceof Error ? err.message : 'Failed to initialize credentials in Supabase PostgreSQL',
     };
   }
 }
@@ -561,7 +560,7 @@ type SessionResolutionResult =
         | 'SESSION_COOKIE_MISSING'
         | 'SESSION_VALIDATION_FAILED'
         | 'SESSION_VERSION_MISMATCH'
-        | 'FIRESTORE_READ_FAILURE';
+        | 'DATABASE_READ_FAILURE';
       httpStatus: 401 | 503;
       detail: string;
     };
@@ -585,9 +584,9 @@ async function resolveSessionDetailed(req: Request): Promise<SessionResolutionRe
   } catch (err) {
     return {
       ok: false,
-      code: 'FIRESTORE_READ_FAILURE',
+      code: 'DATABASE_READ_FAILURE',
       httpStatus: 503,
-      detail: err instanceof Error ? err.message : 'Unable to read sessionVersion from Firestore',
+      detail: err instanceof Error ? err.message : 'Unable to read sessionVersion from database',
     };
   }
 
@@ -627,9 +626,9 @@ async function resolveSessionDetailed(req: Request): Promise<SessionResolutionRe
       } catch (err) {
         return {
           ok: false,
-          code: 'FIRESTORE_READ_FAILURE',
+          code: 'DATABASE_READ_FAILURE',
           httpStatus: 503,
-          detail: err instanceof Error ? err.message : 'Unable to verify session record in Firestore',
+          detail: err instanceof Error ? err.message : 'Unable to verify session record in database',
         };
       }
 
@@ -825,6 +824,9 @@ function validateCertificatePayload(
   const make = sanitizeText(b.make, 80);
   const model = sanitizeText(b.model, 80);
   const manufactureYear = Number(b.manufactureYear);
+  const vehicleType = sanitizeText(b.vehicleType, 60);
+  const vehicleCondition = sanitizeText(b.vehicleCondition, 80);
+  const city = sanitizeText(b.city, 100);
   const chassisNumber = sanitizeText(b.chassisNumber, 40).toUpperCase().replace(/\s+/g, '');
   const engineNumber = sanitizeText(b.engineNumber, 40).toUpperCase().replace(/\s+/g, '');
   const unhideChassisEngine = b.unhideChassisEngine === true;
@@ -899,6 +901,9 @@ function validateCertificatePayload(
       make,
       model,
       manufactureYear,
+      ...(vehicleType ? { vehicleType } : {}),
+      ...(vehicleCondition ? { vehicleCondition } : {}),
+      ...(city ? { city } : {}),
       chassisNumber,
       engineNumber,
       unhideChassisEngine,
@@ -906,6 +911,17 @@ function validateCertificatePayload(
       remarks,
     },
   };
+}
+
+function resolveIssueYearShort(issueDate?: string): string {
+  let yearNum = new Date().getFullYear();
+  if (issueDate && /^\d{4}-\d{2}-\d{2}/.test(issueDate)) {
+    const parsedYear = Number(issueDate.slice(0, 4));
+    if (parsedYear >= 2020 && parsedYear <= 2099) {
+      yearNum = parsedYear;
+    }
+  }
+  return String(yearNum).slice(-2);
 }
 
 async function generateAvailableCandidateNumbers(
@@ -918,23 +934,9 @@ async function generateAvailableCandidateNumbers(
   issueYearShort: string;
 }> {
   const store = getStore();
-  for (let attempt = 0; attempt < 25; attempt++) {
-    const certGen = generateRandomCertificateNumber(issueDate, brand);
-    const regNo = generateRandomScrappingRegNumber(brand);
-    const [certTaken, regTaken] = await Promise.all([
-      store.isCertNumberReserved(certGen.certificateNumber),
-      store.isScrappingRegReserved(regNo),
-    ]);
-    if (!certTaken && !regTaken) {
-      return {
-        brand,
-        certificateNumber: certGen.certificateNumber,
-        scrappingRegNumber: regNo,
-        issueYearShort: certGen.issueYearShort,
-      };
-    }
-  }
-  throw new Error('Unable to allocate unique candidate numbers. Please retry.');
+  const yy = resolveIssueYearShort(issueDate);
+  // Read-only preview of the next sequential PostgreSQL sequence numbers
+  return store.peekNextCandidateNumbers(yy, brand);
 }
 
 async function verifyProtectedPassword(password: string, mode: 'edit' | 'delete'): Promise<boolean> {
@@ -1042,10 +1044,12 @@ export function createApiApp(): express.Express {
       authEngineVersion: AUTH_ENGINE_VERSION,
       deploymentCommit: process.env.VERCEL_GIT_COMMIT_SHA?.trim().slice(0, 7) || null,
       storageMode: store.mode,
-      firestoreConnected: store.mode === 'firestore' ? probe.ok : false,
+      databaseConnected: store.mode === 'supabase' ? probe.ok : false,
+      databaseHost: store.databaseHost,
+      databaseSchema: store.databaseSchema,
       latencyMs: probe.latencyMs,
       storageMessage: probe.message,
-      missingFirestoreEnvVars: store.missingEnvVars ?? [],
+      missingDatabaseEnvVars: store.missingEnvVars ?? [],
       envCredentialsConfigured: hasEnvCredentialsConfigured(),
       sessionSecretConfigured: getSessionSecretStatus().status === 'configured',
       scrapRoutePinConfigured: getConfiguredScrapRoutePin().configured,
@@ -1062,7 +1066,7 @@ export function createApiApp(): express.Express {
     ]);
     const envConfigured = hasEnvCredentialsConfigured();
     const requiresBootstrap =
-      store.mode !== 'firestore_unconfigured' && !hasAnyEnvPasswordConfigured() && !creds;
+      store.mode !== 'supabase_unconfigured' && !hasAnyEnvPasswordConfigured() && !creds;
     const pinConfig = getConfiguredScrapRoutePin();
     const scrapRoutePinStatus: 'configured' | 'missing' | 'invalid_format' = !pinConfig.configured
       ? 'missing'
@@ -1074,9 +1078,9 @@ export function createApiApp(): express.Express {
       requiresBootstrap,
       envConfigured,
       storageMode: store.mode,
-      missingFirestoreEnvVars: store.missingEnvVars,
-      firestoreProjectId: store.projectId,
-      firestoreDatabaseId: store.databaseId,
+      missingDatabaseEnvVars: store.missingEnvVars,
+      databaseHost: store.databaseHost,
+      databaseSchema: store.databaseSchema,
       session,
       facilityName: settings.facilityName,
       publicDomain: settings.publicDomain,
@@ -1162,7 +1166,7 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Certificate Maker Login (Authoritative Source: Firestore admins/primary_credentials)
+  // Certificate Maker Login (Authoritative Source: Supabase admins table)
   router.post('/auth/login', async (req, res) => {
     const store = getStore();
     const ip = getClientIp(req);
@@ -1187,13 +1191,13 @@ export function createApiApp(): express.Express {
       logAuthDiagnostic({
         role: 'maker',
         code: credResult.code,
-        source: 'firestore',
+        source: 'supabase',
         ip,
         detail: credResult.detail,
       });
-      res.status(credResult.code === 'FIREBASE_CONNECTION_FAILURE' ? 503 : 500).json({
+      res.status(credResult.code === 'DATABASE_CONNECTION_FAILURE' ? 503 : 500).json({
         error:
-          credResult.code === 'FIREBASE_CONNECTION_FAILURE'
+          credResult.code === 'DATABASE_CONNECTION_FAILURE'
             ? 'Unable to reach the authentication database. Please retry or contact your administrator.'
             : 'Authentication configuration error. Please contact your administrator.',
       });
@@ -1204,8 +1208,8 @@ export function createApiApp(): express.Express {
     if (!creds || !creds.makerUsername || !creds.makerPasswordHash) {
       logAuthDiagnostic({
         role: 'maker',
-        code: 'MISSING_FIRESTORE_CREDENTIALS',
-        source: 'firestore',
+        code: 'MISSING_DATABASE_CREDENTIALS',
+        source: 'supabase',
         ip,
         detail: !creds ? 'admins/primary_credentials_not_found' : 'maker_credential_field_missing',
       });
@@ -1221,9 +1225,9 @@ export function createApiApp(): express.Express {
       logAuthDiagnostic({
         role: 'maker',
         code: 'INVALID_PASSWORD_HASH_FORMAT',
-        source: 'firestore',
+        source: 'supabase',
         ip,
-        detail: `firestore_makerPasswordHash_${hashCheck.reason}`,
+        detail: `supabase_makerPasswordHash_${hashCheck.reason}`,
       });
       res.status(500).json({
         error: 'Authentication credential verification error. Please contact your administrator.',
@@ -1231,7 +1235,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    // Authoritative check strictly against Firestore admins/primary_credentials
+    // Authoritative check strictly against Supabase admins/primary_credentials
     // (never silently overridden by a stale ADMIN_PASSWORD or ADMIN_USERNAME env var)
     const expectedUsername = normalizeAuthUsernameInput(creds.makerUsername);
     const usernameMatches = timingSafeStringEqual(
@@ -1247,11 +1251,11 @@ export function createApiApp(): express.Express {
       logAuthDiagnostic({
         role: 'maker',
         code: failureCode,
-        source: 'firestore',
+        source: 'supabase',
         ip,
         storageMode: store.mode,
-        projectId: store.projectId,
-        databaseId: store.databaseId,
+        databaseHost: store.databaseHost,
+        databaseSchema: store.databaseSchema,
         sessionVersion: creds.sessionVersion,
         credentialsUpdatedAt: creds.updatedAt,
         staleEnvOverridePresent: Boolean(
@@ -1275,7 +1279,7 @@ export function createApiApp(): express.Express {
             failureCode === 'INCORRECT_USERNAME'
               ? 'Invalid Certificate Maker username'
               : 'Invalid Certificate Maker password',
-          metadata: { diagnosticCode: failureCode, authSource: 'firestore' },
+          metadata: { diagnosticCode: failureCode, authSource: 'supabase' },
         });
       } catch {
         // Do not mask auth failure with an audit write error
@@ -1310,7 +1314,7 @@ export function createApiApp(): express.Express {
       logAuthDiagnostic({
         role: 'maker',
         code: 'SESSION_CREATION_FAILURE',
-        source: 'firestore',
+        source: 'supabase',
         ip,
         detail: err instanceof Error ? err.message : 'Unable to create session token',
       });
@@ -1329,13 +1333,13 @@ export function createApiApp(): express.Express {
         actorRole: 'maker',
         action: 'LOGIN_SUCCESS',
         ipAddress: ip,
-        metadata: { authSource: 'firestore', rememberMe },
+        metadata: { authSource: 'supabase', rememberMe },
       });
     } catch (err) {
       logAuthDiagnostic({
         role: 'maker',
-        code: 'FIREBASE_CONNECTION_FAILURE',
-        source: 'firestore',
+        code: 'DATABASE_CONNECTION_FAILURE',
+        source: 'supabase',
         ip,
         detail: `audit_log_write_warning:${err instanceof Error ? err.message : 'unknown'}`,
       });
@@ -1344,7 +1348,7 @@ export function createApiApp(): express.Express {
     res.json({ session, token });
   });
 
-  // Main Core Admin Separate Unlock (Authoritative Source: Firestore admins/primary_credentials)
+  // Main Core Admin Separate Unlock (Authoritative Source: Supabase admins table)
   router.post('/auth/admin-unlock', async (req, res) => {
     const store = getStore();
     const ip = getClientIp(req);
@@ -1367,13 +1371,13 @@ export function createApiApp(): express.Express {
       logAuthDiagnostic({
         role: 'main_admin',
         code: credResult.code,
-        source: 'firestore',
+        source: 'supabase',
         ip,
         detail: credResult.detail,
       });
-      res.status(credResult.code === 'FIREBASE_CONNECTION_FAILURE' ? 503 : 500).json({
+      res.status(credResult.code === 'DATABASE_CONNECTION_FAILURE' ? 503 : 500).json({
         error:
-          credResult.code === 'FIREBASE_CONNECTION_FAILURE'
+          credResult.code === 'DATABASE_CONNECTION_FAILURE'
             ? 'Unable to reach the authentication database. Please retry.'
             : 'Authentication configuration error. Please contact your administrator.',
       });
@@ -1384,8 +1388,8 @@ export function createApiApp(): express.Express {
     if (!creds || !creds.mainAdminPasswordHash) {
       logAuthDiagnostic({
         role: 'main_admin',
-        code: 'MISSING_FIRESTORE_CREDENTIALS',
-        source: 'firestore',
+        code: 'MISSING_DATABASE_CREDENTIALS',
+        source: 'supabase',
         ip,
         detail: !creds ? 'admins/primary_credentials_not_found' : 'mainAdminPasswordHash_missing',
       });
@@ -1400,9 +1404,9 @@ export function createApiApp(): express.Express {
       logAuthDiagnostic({
         role: 'main_admin',
         code: 'INVALID_PASSWORD_HASH_FORMAT',
-        source: 'firestore',
+        source: 'supabase',
         ip,
-        detail: `firestore_mainAdminPasswordHash_${hashCheck.reason}`,
+        detail: `supabase_mainAdminPasswordHash_${hashCheck.reason}`,
       });
       res.status(500).json({
         error: 'Main Core Admin credential format error. Please run secure local recovery.',
@@ -1410,18 +1414,18 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    // Authoritative check strictly against Firestore admins/primary_credentials.mainAdminPasswordHash
+    // Authoritative check strictly against Supabase admins/primary_credentials.mainAdminPasswordHash
     // (never silently overridden by stale MAIN_ADMIN_PASSWORD or ADMIN_PROTECTED_PASSWORD env vars)
     const passwordMatches = verifyPassword(password, creds.mainAdminPasswordHash);
     if (!passwordMatches) {
       logAuthDiagnostic({
         role: 'main_admin',
         code: 'INCORRECT_PASSWORD',
-        source: 'firestore',
+        source: 'supabase',
         ip,
         storageMode: store.mode,
-        projectId: store.projectId,
-        databaseId: store.databaseId,
+        databaseHost: store.databaseHost,
+        databaseSchema: store.databaseSchema,
         sessionVersion: creds.sessionVersion,
         credentialsUpdatedAt: creds.updatedAt,
         staleEnvOverridePresent: Boolean(
@@ -1439,7 +1443,7 @@ export function createApiApp(): express.Express {
           action: 'ADMIN_UNLOCK_FAILED',
           ipAddress: ip,
           reason: 'Invalid Main Core Admin unlock password',
-          metadata: { diagnosticCode: 'INCORRECT_PASSWORD', authSource: 'firestore' },
+          metadata: { diagnosticCode: 'INCORRECT_PASSWORD', authSource: 'supabase' },
         });
       } catch {
         // non-fatal
@@ -1472,7 +1476,7 @@ export function createApiApp(): express.Express {
       logAuthDiagnostic({
         role: 'main_admin',
         code: 'SESSION_CREATION_FAILURE',
-        source: 'firestore',
+        source: 'supabase',
         ip,
         detail: err instanceof Error ? err.message : 'Unable to create admin session token',
       });
@@ -1491,7 +1495,7 @@ export function createApiApp(): express.Express {
         actorRole: 'main_admin',
         action: 'ADMIN_UNLOCK_SUCCESS',
         ipAddress: ip,
-        metadata: { authSource: 'firestore' },
+        metadata: { authSource: 'supabase' },
       });
     } catch {
       // non-fatal
@@ -1512,7 +1516,7 @@ export function createApiApp(): express.Express {
           await store.revokeSession(session.sid);
         } catch (err) {
           logSystemDiagnostic({
-            code: 'FIRESTORE_READ_FAILURE',
+            code: 'DATABASE_READ_FAILURE',
             route: req.originalUrl,
             ip: getClientIp(req),
             role: session.role,
@@ -1564,7 +1568,7 @@ export function createApiApp(): express.Express {
       });
       res.status(503).json({
         error:
-          'SCRAP_ROUTE_PIN is not configured on this server. Add SCRAP_ROUTE_PIN in Vercel Project Settings -> Environment Variables (Production) and trigger a fresh redeploy.',
+          'SCRAP_ROUTE_PIN is not configured on this server. Add SCRAP_ROUTE_PIN in your server environment variables and redeploy.',
         code: 'SCRAP_ROUTE_PIN_UNCONFIGURED',
       });
       return;
@@ -1579,7 +1583,7 @@ export function createApiApp(): express.Express {
       });
       res.status(500).json({
         error:
-          'SCRAP_ROUTE_PIN configuration format is invalid. Set either a plain PIN or a valid salted scrypt$salt$key hash in Vercel Environment Variables (Production) and redeploy.',
+          'SCRAP_ROUTE_PIN configuration format is invalid. Set either a plain PIN or a valid salted scrypt$salt$key hash in your server environment variables and redeploy.',
         code: 'SCRAP_ROUTE_PIN_INVALID_CONFIG',
       });
       return;
@@ -1765,7 +1769,7 @@ export function createApiApp(): express.Express {
       cert = await store.getCertificateByNumber(certNumber);
     } catch (err) {
       logSystemDiagnostic({
-        code: 'FIRESTORE_READ_FAILURE',
+        code: 'DATABASE_READ_FAILURE',
         route: req.originalUrl,
         ip: getClientIp(req),
         detail: err instanceof Error ? err.message : 'verify_database_unreachable',
@@ -1883,9 +1887,13 @@ export function createApiApp(): express.Express {
       res.json(candidate);
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'next_number_generation_failed';
-      if (detail.toLowerCase().includes('firestore') || detail.toLowerCase().includes('fetch')) {
+      if (
+        detail.toLowerCase().includes('supabase') ||
+        detail.toLowerCase().includes('database') ||
+        detail.toLowerCase().includes('fetch')
+      ) {
         logSystemDiagnostic({
-          code: 'FIRESTORE_READ_FAILURE',
+          code: 'DATABASE_READ_FAILURE',
           route: req.originalUrl,
           ip,
           role: req.session?.role,
@@ -1974,7 +1982,7 @@ export function createApiApp(): express.Express {
       });
     } catch (err) {
       logSystemDiagnostic({
-        code: 'FIRESTORE_READ_FAILURE',
+        code: 'DATABASE_READ_FAILURE',
         route: req.originalUrl,
         ip: getClientIp(req),
         role: req.session?.role,
@@ -1982,7 +1990,7 @@ export function createApiApp(): express.Express {
       });
       res.status(503).json({
         error: 'Unable to check vehicle registration registry right now. Please retry.',
-        code: 'FIRESTORE_READ_FAILURE',
+        code: 'DATABASE_READ_FAILURE',
       });
     }
   });
@@ -2135,6 +2143,9 @@ export function createApiApp(): express.Express {
       make: updates.make,
       model: updates.model,
       manufactureYear: updates.manufactureYear,
+      ...(updates.vehicleType !== undefined ? { vehicleType: updates.vehicleType } : {}),
+      ...(updates.vehicleCondition !== undefined ? { vehicleCondition: updates.vehicleCondition } : {}),
+      ...(updates.city !== undefined ? { city: updates.city } : {}),
       chassisNumber: updates.chassisNumber,
       engineNumber: updates.engineNumber,
       unhideChassisEngine: updates.unhideChassisEngine === true,
@@ -2420,6 +2431,9 @@ export function createApiApp(): express.Express {
         make: validated.data.make.trim().toUpperCase(),
         model: validated.data.model.trim().toUpperCase(),
         manufactureYear: Number(validated.data.manufactureYear),
+        vehicleType: (validated.data.vehicleType ?? '').trim().toUpperCase(),
+        vehicleCondition: (validated.data.vehicleCondition ?? '').trim().toUpperCase(),
+        city: (validated.data.city ?? '').trim().toUpperCase(),
         chassisNumber: validated.data.chassisNumber.trim().toUpperCase(),
         engineNumber: validated.data.engineNumber.trim().toUpperCase(),
       })
@@ -2458,7 +2472,7 @@ export function createApiApp(): express.Express {
       settings = await store.getSettings();
     } catch (err) {
       logSystemDiagnostic({
-        code: 'FIRESTORE_READ_FAILURE',
+        code: 'DATABASE_READ_FAILURE',
         route: req.originalUrl,
         ip,
         role: req.session?.role,
@@ -2466,7 +2480,7 @@ export function createApiApp(): express.Express {
       });
       res.status(503).json({
         error: 'Unable to communicate with the certificate database. Please retry.',
-        code: 'FIRESTORE_READ_FAILURE',
+        code: 'DATABASE_READ_FAILURE',
       });
       return;
     }
@@ -2485,15 +2499,15 @@ export function createApiApp(): express.Express {
       }
     } catch (err) {
       logSystemDiagnostic({
-        code: 'FIRESTORE_READ_FAILURE',
+        code: 'DATABASE_READ_FAILURE',
         route: req.originalUrl,
         ip,
         role: req.session?.role,
         detail: err instanceof Error ? err.message : 'Unable to check vehicle registration registry',
       });
       res.status(503).json({
-        error: 'Unable to verify vehicle registration uniqueness against Firestore. Please retry.',
-        code: 'FIRESTORE_READ_FAILURE',
+        error: 'Unable to verify vehicle registration uniqueness against the database. Please retry.',
+        code: 'DATABASE_READ_FAILURE',
       });
       return;
     }
@@ -2600,14 +2614,15 @@ export function createApiApp(): express.Express {
       };
     }
 
-    // Retry up to 8 times if a random number collides concurrently
+    // Retry up to 8 times if a candidate number collides concurrently
     let candidateCertNo = input.certificateNumber;
     let candidateRegNo = input.scrappingRegNumber;
+    const issueYearShort = resolveIssueYearShort(input.issueDate);
 
     for (let attempt = 0; attempt < 8; attempt++) {
       if (!candidateCertNo || !candidateRegNo || attempt > 0) {
         try {
-          const fresh = await generateAvailableCandidateNumbers(input.issueDate, requestedBrand);
+          const fresh = await store.allocateNextCertificateNumbers(issueYearShort, requestedBrand);
           candidateCertNo = fresh.certificateNumber;
           candidateRegNo = fresh.scrappingRegNumber;
         } catch (err) {
@@ -2616,7 +2631,7 @@ export function createApiApp(): express.Express {
             route: req.originalUrl,
             ip,
             role: req.session?.role,
-            detail: err instanceof Error ? err.message : 'Candidate number allocation failed',
+            detail: err instanceof Error ? err.message : 'Sequential number allocation failed',
           });
           try {
             await store.addAuditLog({
@@ -2650,7 +2665,7 @@ export function createApiApp(): express.Express {
         continue;
       }
 
-      const certId = generateRecordId('cert');
+      const certId = generateCertificateUuid();
       const qrToken = generateQrToken();
       const pdfStoragePath = buildImmutablePdfStoragePath(certId, 1, candidateCertNo);
       const baseCert: Omit<CertificateRecord, 'canonicalHash'> = {
@@ -2671,6 +2686,9 @@ export function createApiApp(): express.Express {
         make: input.make,
         model: input.model,
         manufactureYear: input.manufactureYear,
+        ...(input.vehicleType ? { vehicleType: input.vehicleType } : {}),
+        ...(input.vehicleCondition ? { vehicleCondition: input.vehicleCondition } : {}),
+        ...(input.city ? { city: input.city } : {}),
         chassisNumber: input.chassisNumber,
         engineNumber: input.engineNumber,
         unhideChassisEngine: input.unhideChassisEngine === true,
@@ -2918,7 +2936,7 @@ export function createApiApp(): express.Express {
           route: req.originalUrl,
           ip,
           role: req.session?.role,
-          detail: err instanceof Error ? err.message : 'Atomic Firestore certificate save failed',
+          detail: err instanceof Error ? err.message : 'Atomic PostgreSQL certificate save failed',
         });
         try {
           await store.addAuditLog({
@@ -2929,14 +2947,14 @@ export function createApiApp(): express.Express {
             action: 'CERTIFICATE_ISSUANCE_FAILED',
             certificateNumber: candidateCertNo,
             ipAddress: ip,
-            reason: 'Atomic Firestore persistence or read-back verification failed',
+            reason: 'Atomic PostgreSQL persistence or read-back verification failed',
             metadata: { brand: requestedBrand, stage: 'atomic_commit' },
           });
         } catch {
           // non-fatal
         }
         res.status(503).json({
-          error: 'Failed to save certificate to Firestore. Please retry — idempotency prevents duplicates.',
+          error: 'Failed to save certificate to Supabase PostgreSQL. Please retry — idempotency prevents duplicates.',
           code: 'CERTIFICATE_SAVE_FAILURE',
         });
         return;
@@ -3537,7 +3555,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    // Default: Archive (SOFT_DELETED — permanently stored in Firestore archive, restorable anytime, never auto-deleted)
+    // Default: Archive (SOFT_DELETED — permanently stored in Supabase PostgreSQL archive, restorable anytime, never auto-deleted)
     const softDeletedBase: Omit<CertificateRecord, 'canonicalHash'> = {
       ...existing,
       status: 'SOFT_DELETED',
@@ -4040,7 +4058,7 @@ export function createApiApp(): express.Express {
       settings,
       envManagedCredentials: false,
       makerPasswordEnvManaged: false,
-      makerAuthSource: creds ? 'firestore' : hasEnvCredentialsConfigured() ? 'env_bootstrap_pending' : 'unconfigured',
+      makerAuthSource: creds ? 'supabase' : hasEnvCredentialsConfigured() ? 'env_bootstrap_pending' : 'unconfigured',
       staleMakerEnvIgnored,
       makerUsername:
         creds?.makerUsername ||
@@ -4051,8 +4069,8 @@ export function createApiApp(): express.Express {
           process.env.GOOGLE_DRIVE_PRIVATE_KEY?.trim()
       ),
       storageMode: store.mode,
-      firestoreProjectId: store.projectId,
-      firestoreDatabaseId: store.databaseId,
+      databaseHost: store.databaseHost,
+      databaseSchema: store.databaseSchema,
     });
   });
 
@@ -4092,7 +4110,7 @@ export function createApiApp(): express.Express {
     res.json({ settings: updated });
   });
 
-  // Password rotation + immediate global session invalidation (Firestore authoritative for all roles)
+  // Password rotation + immediate global session invalidation (Supabase authoritative for all roles)
   router.post('/admin/rotate-passwords', requireMainAdmin, async (req: AuthedRequest, res) => {
     const store = getStore();
     const credRes = await resolveAuthoritativeCredentials(store);
@@ -4166,19 +4184,19 @@ export function createApiApp(): express.Express {
       actorRole: req.session!.role,
       action: 'PASSWORD_ROTATED',
       ipAddress: getClientIp(req),
-      reason: 'Rotated server-side scrypt credentials in Firestore and incremented sessionVersion',
-      metadata: { newSessionVersion: nextVersion, authSource: 'firestore' },
+      reason: 'Rotated server-side scrypt credentials in Supabase PostgreSQL and incremented sessionVersion',
+      metadata: { newSessionVersion: nextVersion, authSource: 'supabase' },
     });
 
     res.json({
       success: true,
       session,
       token,
-      message: 'Credentials rotated in Firestore. All previous Maker and Admin sessions have been invalidated.',
+      message: 'Credentials rotated in Supabase PostgreSQL. All previous Maker and Admin sessions have been invalidated.',
     });
   });
 
-  // Dedicated Maker-Only Password Rotation (Firestore is authoritative; updates ONLY makerPasswordHash, preserves username & Main Core Admin)
+  // Dedicated Maker-Only Password Rotation (Supabase is authoritative; updates ONLY makerPasswordHash, preserves username & Main Core Admin)
   router.post('/admin/rotate-maker-password', requireMainAdmin, async (req: AuthedRequest, res) => {
     const store = getStore();
     const credRes = await resolveAuthoritativeCredentials(store);
@@ -4186,19 +4204,19 @@ export function createApiApp(): express.Express {
       logAuthDiagnostic({
         role: 'main_admin',
         code: credRes.code,
-        source: 'firestore',
+        source: 'supabase',
         ip: getClientIp(req),
         detail: credRes.detail,
       });
-      res.status(credRes.code === 'FIREBASE_CONNECTION_FAILURE' ? 503 : 500).json({
-        error: 'Unable to read stored credentials from Firestore.',
+      res.status(credRes.code === 'DATABASE_CONNECTION_FAILURE' ? 503 : 500).json({
+        error: 'Unable to read stored credentials from Supabase PostgreSQL.',
       });
       return;
     }
 
     const creds = credRes.creds;
     if (!creds) {
-      res.status(404).json({ error: 'Stored primary_credentials document not found.' });
+      res.status(404).json({ error: 'Stored primary_credentials record not found.' });
       return;
     }
 
@@ -4235,7 +4253,7 @@ export function createApiApp(): express.Express {
 
     await store.saveCredentials(updatedCreds);
 
-    // Read back from Firestore to verify persisted hash integrity before returning success
+    // Read back from Supabase to verify persisted hash integrity before returning success
     const reloaded = await store.getCredentials();
     if (!reloaded || !verifyPassword(newMakerPassword, reloaded.makerPasswordHash)) {
       res.status(500).json({ error: 'Post-write credential verification failed. Please retry.' });
@@ -4257,8 +4275,8 @@ export function createApiApp(): express.Express {
       actorRole: req.session!.role,
       action: 'PASSWORD_ROTATED',
       ipAddress: getClientIp(req),
-      reason: 'Rotated Maker password hash only in Firestore (username and Main Core Admin password unchanged)',
-      metadata: { scope: 'maker_only', authSource: 'firestore', newSessionVersion: nextVersion },
+      reason: 'Rotated Maker password hash only in Supabase PostgreSQL (username and Main Core Admin password unchanged)',
+      metadata: { scope: 'maker_only', authSource: 'supabase', newSessionVersion: nextVersion },
     });
 
     res.json({
@@ -4266,7 +4284,7 @@ export function createApiApp(): express.Express {
       session,
       token,
       makerUsername: reloaded.makerUsername,
-      message: 'Maker password updated in Firestore with a new salted scrypt hash. Previous sessions have been invalidated.',
+      message: 'Maker password updated in Supabase PostgreSQL with a new salted scrypt hash. Previous sessions have been invalidated.',
     });
   });
 
@@ -4322,11 +4340,11 @@ export function createApiApp(): express.Express {
     res.json({
       status: probe.ok ? 'healthy' : 'degraded',
       storageMode: store.mode,
-      firestoreConnected: store.mode === 'firestore' ? probe.ok : false,
+      databaseConnected: store.mode === 'supabase' ? probe.ok : false,
       storageLatencyMs: probe.latencyMs,
       storageMessage: probe.message,
-      firestoreProjectId: store.projectId,
-      firestoreDatabaseId: store.databaseId,
+      databaseHost: store.databaseHost,
+      databaseSchema: store.databaseSchema,
       nodeVersion: process.version,
       uptimeSeconds: Math.round(process.uptime()),
       reservedCertNumbers: reserved.certCount,
@@ -4353,7 +4371,7 @@ export function createApiApp(): express.Express {
 
     const authoritativeSource: AdminConfigHealth['mainAdminCredentialSource']['authoritativeSource'] =
       rawCreds
-        ? 'firestore_admins_primary_credentials'
+        ? 'supabase_admins_primary_credentials'
         : hasEnvCredentialsConfigured()
           ? 'env_bootstrap_pending'
           : 'unconfigured';
@@ -4476,11 +4494,11 @@ export function createApiApp(): express.Express {
       scrapRoutePin,
       sessionSigningSecret: sessionSecret,
       cronBackupSecretConfigured: Boolean(process.env.CRON_SECRET?.trim()),
-      firebaseConnection: {
-        status: store.mode === 'firestore' && probe.ok ? 'connected' : 'failed',
+      databaseConnection: {
+        status: store.mode === 'supabase' && probe.ok ? 'connected' : 'failed',
         storageMode: store.mode,
-        projectId: store.projectId,
-        databaseId: store.databaseId,
+        databaseHost: store.databaseHost,
+        databaseSchema: store.databaseSchema,
         latencyMs: probe.latencyMs,
         message: probe.message,
       },
@@ -4514,7 +4532,7 @@ export function createApiApp(): express.Express {
   // Centralized API Error Handler
   app.use(async (err: unknown, req: Request, res: Response, _next: NextFunction) => {
     const errObj = err as NodeJS.ErrnoException;
-    if (errObj?.code === 'FIRESTORE_UNCONFIGURED') {
+    if (errObj?.code === 'SUPABASE_UNCONFIGURED') {
       res.status(503).json({ error: errObj.message });
       return;
     }

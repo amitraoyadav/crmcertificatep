@@ -569,13 +569,13 @@ export const api = {
     settings: SystemSettings;
     envManagedCredentials: boolean;
     makerPasswordEnvManaged: boolean;
-    makerAuthSource: 'firestore' | 'env_bootstrap_pending' | 'unconfigured';
+    makerAuthSource: 'supabase' | 'env_bootstrap_pending' | 'unconfigured';
     staleMakerEnvIgnored: boolean;
     makerUsername: string;
     driveEnvConfigured: boolean;
-    storageMode: 'firestore' | 'staging_memory' | 'firestore_unconfigured';
-    firestoreProjectId: string | null;
-    firestoreDatabaseId: string | null;
+    storageMode: 'supabase' | 'staging_memory' | 'supabase_unconfigured';
+    databaseHost: string | null;
+    databaseSchema: string | null;
   }> {
     return apiRequest('/api/admin/settings');
   },
@@ -632,12 +632,12 @@ export const api = {
 
   getAdminHealth(): Promise<{
     status: string;
-    storageMode: 'firestore' | 'staging_memory' | 'firestore_unconfigured';
-    firestoreConnected: boolean;
+    storageMode: 'supabase' | 'staging_memory' | 'supabase_unconfigured';
+    databaseConnected: boolean;
     storageLatencyMs: number;
     storageMessage: string;
-    firestoreProjectId: string | null;
-    firestoreDatabaseId: string | null;
+    databaseHost: string | null;
+    databaseSchema: string | null;
     nodeVersion: string;
     uptimeSeconds: number;
     reservedCertNumbers: number;

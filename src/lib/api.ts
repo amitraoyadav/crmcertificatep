@@ -317,13 +317,18 @@ export const api = {
   // Maker & Issuance
   getCandidateNumbers(
     issueDate?: string,
-    brand: CertificateBrand = 'parivahan'
+    brand: CertificateBrand = 'parivahan',
+    exclude?: { certNumber?: string; regNumber?: string }
   ): Promise<CandidateNumbers> {
     const qs = new URLSearchParams();
     if (issueDate) qs.set('issueDate', issueDate);
     if (brand !== 'parivahan') qs.set('brand', brand);
+    if (exclude?.certNumber) qs.set('excludeCert', exclude.certNumber);
+    if (exclude?.regNumber) qs.set('excludeReg', exclude.regNumber);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return apiRequest<CandidateNumbers>(`/api/certificates/next-numbers${suffix}`);
+    return apiRequest<CandidateNumbers>(`/api/certificates/next-numbers${suffix}`, {
+      cache: 'no-store',
+    });
   },
 
   checkVehicleRegistration(vehicleRegNumber: string): Promise<{
@@ -400,10 +405,24 @@ export const api = {
   getAdminCertificates(params?: {
     search?: string;
     status?: string;
-  }): Promise<{ certificates: CertificateRecord[]; total: number; registryTotal: number }> {
+    includeStats?: boolean;
+    limit?: number;
+    offset?: number;
+  }): Promise<{
+    certificates: CertificateRecord[];
+    total: number;
+    registryTotal: number;
+    limit?: number;
+    offset?: number;
+    hasMore?: boolean;
+    stats?: DashboardStats;
+  }> {
     const qs = new URLSearchParams();
     if (params?.search) qs.set('search', params.search);
     if (params?.status && params.status !== 'ALL') qs.set('status', params.status);
+    if (params?.includeStats) qs.set('includeStats', 'true');
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return apiRequest(`/api/admin/certificates${suffix}`);
   },

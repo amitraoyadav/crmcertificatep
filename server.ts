@@ -87,6 +87,9 @@ export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElem
 async function startServer(): Promise<void> {
   const app = createApiApp();
   const httpServer = http.createServer(app);
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 120_000;
   const rootDir = process.cwd();
   let viteServer: { middlewares: express.RequestHandler; close(): Promise<void> } | null = null;
 
@@ -119,6 +122,9 @@ async function startServer(): Promise<void> {
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexHtml);
       } else {
         res.status(404).send('Production build not found. Run npm run build first.');
@@ -128,6 +134,34 @@ async function startServer(): Promise<void> {
 
   httpServer.listen(PORT, HOST, () => {
     console.log(`Parivahan Scrappers server listening on http://${HOST}:${PORT}`);
+    import('./src/server/crypto.ts')
+      .then(({ getSessionSecretStatus, isStrictSessionSecretRequired }) => {
+        const s = getSessionSecretStatus();
+        if (s.status !== 'configured' || !s.strongHex64) {
+          console.warn(
+            JSON.stringify({
+              event: 'SECURITY_CONFIG_WARNING',
+              code: 'ADMIN_SESSION_SECRET_NOT_HEX64',
+              status: s.status,
+              strongHex64: s.strongHex64,
+              strictRequired: isStrictSessionSecretRequired(),
+              action: 'Set a dedicated 64-character hex ADMIN_SESSION_SECRET in server Secrets.',
+            })
+          );
+        }
+        if (!process.env.CRON_SECRET?.trim()) {
+          console.warn(
+            JSON.stringify({
+              event: 'SECURITY_CONFIG_WARNING',
+              code: 'CRON_SECRET_MISSING',
+              action: 'Set CRON_SECRET and configure a daily scheduler calling /api/cron/backup.',
+            })
+          );
+        }
+      })
+      .catch(() => {
+        // non-fatal startup advisory
+      });
   });
 
   const shutdown = () => {

@@ -146,6 +146,8 @@ export interface RegistryStore {
   // Reserved Numbers & Permanent Vehicle Registration Registry
   isCertNumberReserved(certNumber: string): Promise<boolean>;
   isScrappingRegReserved(regNumber: string): Promise<boolean>;
+  hasCertificateWithCertNumber?(certNumber: string): Promise<boolean>;
+  hasCertificateWithScrappingReg?(regNumber: string): Promise<boolean>;
   getReservedCounts(): Promise<{ certCount: number; regCount: number }>;
   getAllReservedNumbers(): Promise<{
     certNumbers: ReservedCertNumberRecord[];
@@ -512,6 +514,26 @@ export class StagingMemoryStore implements RegistryStore {
 
   async isScrappingRegReserved(regNumber: string): Promise<boolean> {
     return this.reservedRegNumbers.has(regNumber.trim().toUpperCase());
+  }
+
+  async hasCertificateWithCertNumber(certNumber: string): Promise<boolean> {
+    const target = certNumber.trim().toUpperCase();
+    for (const cert of this.certificates.values()) {
+      if (cert.certificateNumber.toUpperCase() === target) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async hasCertificateWithScrappingReg(regNumber: string): Promise<boolean> {
+    const target = regNumber.trim().toUpperCase();
+    for (const cert of this.certificates.values()) {
+      if (cert.scrappingRegNumber.toUpperCase() === target) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async getReservedCounts(): Promise<{ certCount: number; regCount: number }> {
@@ -1046,6 +1068,8 @@ class UnconfiguredSupabaseStore implements RegistryStore {
   async saveSettings() { this.fail(); }
   async isCertNumberReserved(): Promise<boolean> { return this.fail(); }
   async isScrappingRegReserved(): Promise<boolean> { return this.fail(); }
+  async hasCertificateWithCertNumber(): Promise<boolean> { return this.fail(); }
+  async hasCertificateWithScrappingReg(): Promise<boolean> { return this.fail(); }
   async getReservedCounts() { return { certCount: 0, regCount: 0 }; }
   async getAllReservedNumbers() { return this.fail(); }
   async getVehicleRegistrationRecord(): Promise<VehicleRegistrationRegistryRecord | null> { return this.fail(); }

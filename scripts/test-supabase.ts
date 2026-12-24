@@ -49,14 +49,37 @@ async function main(): Promise<void> {
       process.exit(1);
     }
 
+    const EXPECTED_TABLES = [
+      'certificates',
+      'certificate_versions',
+      'reserved_certificate_numbers',
+      'reserved_scrapping_numbers',
+      'vehicle_registration_registry',
+      'idempotency_keys',
+      'admins',
+      'auth_sessions',
+      'auth_rate_limits',
+      'settings',
+      'audit_logs',
+      'database_backups',
+      'database_backup_chunks',
+      'drive_sync_logs',
+      'system_errors',
+    ] as const;
+
+    const tableCounts = await Promise.all(
+      EXPECTED_TABLES.map(async (table) => ({
+        table,
+        count: await store.countCollection(table),
+      }))
+    );
+
     const [
-      certCount,
       reserved,
       creds,
       nextParivahan,
       nextScrapRoute,
     ] = await Promise.all([
-      store.countCollection('certificates'),
       store.getReservedCounts(),
       store.getCredentials(),
       store.peekNextCandidateNumbers(String(new Date().getFullYear()).slice(-2), 'parivahan'),
@@ -64,11 +87,15 @@ async function main(): Promise<void> {
     ]);
 
     console.log(`Status        : CONNECTED (${ping.latencyMs}ms)`);
-    console.log(`Certificates  : ${certCount} (read-only count)`);
+    console.log(`Tables OK     : ${tableCounts.length}/${EXPECTED_TABLES.length} verified in "${schema}"`);
+    for (const { table, count } of tableCounts) {
+      console.log(`  - ${table.padEnd(32)}: ${count} row(s)`);
+    }
     console.log(`Reserved Nos  : ${reserved.certCount} certs / ${reserved.regCount} regs`);
     console.log(`Credentials   : ${creds ? 'PRESENT (admins/primary_credentials)' : 'NOT INITIALIZED YET'}`);
-    console.log(`Next Parivahan: ${nextParivahan.certificateNumber} / ${nextParivahan.scrappingRegNumber}`);
-    console.log(`Next ScrapRte : ${nextScrapRoute.certificateNumber} / ${nextScrapRoute.scrappingRegNumber}`);
+    console.log(`Sequences OK  : 4/4 verified (read-only peek)`);
+    console.log(`  - Parivahan   : ${nextParivahan.certificateNumber} / ${nextParivahan.scrappingRegNumber}`);
+    console.log(`  - Scrap Route : ${nextScrapRoute.certificateNumber} / ${nextScrapRoute.scrappingRegNumber}`);
     console.log('\n[PASSED] Read-only Supabase PostgreSQL verification succeeded (0 records modified).\n');
   } catch (err) {
     console.error(`\n[FAILED] ${sanitizeSupabaseError(err instanceof Error ? err.message : String(err))}`);

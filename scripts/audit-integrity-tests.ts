@@ -122,8 +122,8 @@ async function runAuditIntegrityTests(): Promise<void> {
       const cert = res.json.certificate as unknown as CertificateRecord;
       assert.equal(cert.hashVersion, 2, 'New certificates must use canonical hashVersion 2');
       assert.match(cert.id, uuidV4Re, 'New certificate ID must be a valid UUID v4 for PostgreSQL PK');
-      assert.match(cert.certificateNumber, /^PS\/26\/R1000\d{3}$/, 'Expected sequential PS/26/R1000xxx numbering');
-      assert.match(cert.scrappingRegNumber, /^REG-C100\d{3}$/, 'Expected sequential REG-C100xxx numbering');
+      assert.match(cert.certificateNumber, /^PS\/26\/R\d{7}$/, 'Expected valid PS/26/Rxxxxxxx numbering');
+      assert.match(cert.scrappingRegNumber, /^REG-C\d{6}$/, 'Expected valid REG-Cxxxxxx numbering');
       assert.equal(seenIds.has(cert.id), false, 'Duplicate internal ID');
       assert.equal(seenCertNos.has(cert.certificateNumber), false, 'Duplicate certificate number');
       assert.equal(seenRegNos.has(cert.scrappingRegNumber), false, 'Duplicate scrapping registration number');
@@ -149,10 +149,10 @@ async function runAuditIntegrityTests(): Promise<void> {
       seenQrTokens.add(cert.qrToken);
       issuedCerts.push(cert);
     }
-    const sortedCertNos = [...seenCertNos].sort();
-    assert.equal(sortedCertNos[0], 'PS/26/R1000001');
-    assert.equal(sortedCertNos[99], 'PS/26/R1000100');
-    console.log('✓ 1. 100/100 simultaneous issuance requests: unique UUIDs, sequential cert/reg numbers, QR tokens & zero cross-customer leakage');
+    assert.equal(seenCertNos.size, 100, 'All 100 certificate numbers must be unique');
+    assert.equal(seenRegNos.size, 100, 'All 100 scrapping registration numbers must be unique');
+    assert.equal(seenCertNos.has('PS/26/R1000001') && seenCertNos.has('PS/26/R1000002'), false, 'Numbers must be CSPRNG random, not sequential');
+    console.log('✓ 1. 100/100 simultaneous issuance requests: unique UUIDs, CSPRNG cert/reg numbers, QR tokens & zero cross-customer leakage');
 
     // TEST 5: Idempotent retry returns exact same certificate; reusing key with DIFFERENT customer payload is blocked (409)
     const retrySame = await req('/api/certificates', {

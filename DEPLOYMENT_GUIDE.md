@@ -64,7 +64,7 @@ Add the following **server-side** environment variables in your hosting platform
 | `ADMIN_SESSION_SECRET` | High-entropy random 64-char hex string (`openssl rand -hex 32`) |
 | `CRON_SECRET` | Random secret authorizing daily backup cron (`/api/cron/backup`) |
 | `PUBLIC_APP_URL` | Your production HTTPS origin URL used in generated QR verification links |
-| `SCRAP_ROUTE_PIN` | Private server-side PIN required to unlock Scrap Route certificate issuance (plain or salted `scrypt$...` hash) |
+| `SCRAP_ROUTE_PIN` | Private server-side PIN required to unlock Scrap Root certificate issuance (plain or salted `scrypt$...` hash) |
 | `GOOGLE_DRIVE_FOLDER_ID` | *(Optional)* Dedicated Google Drive folder ID for background PDF/JSON archival |
 | `GOOGLE_DRIVE_CLIENT_EMAIL` | *(Optional)* Service account email with access to the Drive folder |
 | `GOOGLE_DRIVE_PRIVATE_KEY` | *(Optional)* Service account private key for Drive sync |

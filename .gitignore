@@ -29,6 +29,7 @@ crm-certificates-*.json
 # Local backups, historical exports, and generated certificate PDFs
 database_backups/
 vault_backups/
+backups-offsite/
 historical_exports/
 certificates.json
 MASTER_CERTIFICATE_REGISTRY.json

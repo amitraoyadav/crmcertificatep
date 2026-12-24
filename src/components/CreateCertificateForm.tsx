@@ -87,7 +87,13 @@ function createIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `cert_req_${crypto.randomUUID()}`;
   }
-  return `cert_req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `cert_req_${hex}`;
+  }
+  return `cert_req_${Date.now().toString(36)}_fallback`;
 }
 
 export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React.memo(({
@@ -159,7 +165,12 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
   const isScrapRouteLocked = selectedBrand === 'scrap_route' && !scrapRouteAuthorized;
 
   const loadCandidates = useCallback(
-    async (issueDate?: string, brand: CertificateBrand = selectedBrand) => {
+    async (
+      issueDate?: string,
+      brand: CertificateBrand = selectedBrand,
+      exclude?: { certNumber?: string; regNumber?: string },
+      options?: { isManualRefresh?: boolean }
+    ) => {
       const reqId = ++candidateReqSeqRef.current;
       if (brand === 'scrap_route' && !scrapRouteAuthorized) {
         setCandidates(null);
@@ -169,12 +180,16 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
       setLoadingCandidates(true);
       setCandidateError(null);
       try {
-        const next = await api.getCandidateNumbers(issueDate, brand);
+        const next = await api.getCandidateNumbers(issueDate, brand, exclude);
         if (reqId !== candidateReqSeqRef.current) return;
         setCandidates(next);
         setSessionExpired(false);
       } catch (err) {
         if (reqId !== candidateReqSeqRef.current) return;
+        // Never keep an old excluded pair on screen after a failed manual refresh
+        if (options?.isManualRefresh) {
+          setCandidates(null);
+        }
         if (err instanceof ApiError && err.status === 401) {
           setSessionExpired(true);
           setCandidateError('Session expired. Please sign in again.');
@@ -187,12 +202,12 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
           onScrapRouteAuthChange?.(false);
           setPinSuccess(null);
           setCandidates(null);
-          setPinError('Scrap Route PIN authorization expired. Please verify your PIN again.');
+          setPinError('Scrap Root PIN authorization expired. Please verify your PIN again.');
         } else {
           setCandidateError(
             err instanceof ApiError
               ? err.message
-              : 'Unable to load next available numbers. Click Retry.'
+              : 'Unable to generate unique numbers. Click Retry.'
           );
         }
       } finally {
@@ -229,7 +244,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
     if (verifyingPin) return;
     const trimmedPin = pinInput.trim();
     if (!trimmedPin) {
-      setPinError('Please enter the Scrap Route PIN.');
+      setPinError('Please enter the Scrap Root PIN.');
       setPinErrorCode('SCRAP_ROUTE_PIN_EMPTY');
       return;
     }
@@ -247,10 +262,10 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
         setPinErrorCode(null);
         setPinSuccess(
           res.message ||
-            'Scrap Route PIN verified. Scrap Route certificate issuance is now unlocked for this session.'
+            'Scrap Root PIN verified. Scrap Root certificate issuance is now unlocked for this session.'
         );
       } else {
-        setPinError('Scrap Route PIN verification did not succeed. Please try again.');
+        setPinError('Scrap Root PIN verification did not succeed. Please try again.');
         setPinErrorCode('SCRAP_ROUTE_PIN_INVALID');
       }
     } catch (err) {
@@ -268,7 +283,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
         setPinError(err.message);
         setPinErrorCode(err.code ?? null);
       } else {
-        setPinError('Unable to verify Scrap Route PIN. Please try again.');
+        setPinError('Unable to verify Scrap Root PIN. Please try again.');
         setPinErrorCode('NETWORK_ERROR');
       }
     } finally {
@@ -510,7 +525,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
         onScrapRouteAuthChange?.(false);
         setPinSuccess(null);
         setCandidates(null);
-        setPinError('Scrap Route PIN verification is required before issuing Scrap Route certificates.');
+        setPinError('Scrap Root PIN verification is required before issuing Scrap Root certificates.');
       } else {
         setOverrideOwnerPassword('');
         setError(
@@ -545,7 +560,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-50"
             >
               <Lock className="w-3.5 h-3.5 text-slate-500" />
-              {lockingScrapRoute ? 'Locking...' : 'Lock Scrap Route'}
+              {lockingScrapRoute ? 'Locking...' : 'Lock Scrap Root'}
             </button>
           )}
         </div>
@@ -583,7 +598,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-display font-bold text-sm text-[#065F46]">
-                Scrap Route Certificate
+                Scrap Root Certificate
               </span>
               {scrapRouteAuthorized ? (
                 <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-200 shrink-0">
@@ -598,7 +613,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
               )}
             </div>
             <p className="text-xs text-slate-600 mt-1">
-              Dedicated Scrap Route branding · Numbers{' '}
+              Dedicated Scrap Root branding · Numbers{' '}
               <span className="font-mono font-semibold">SR/YY/R...</span> · Private PIN required
             </p>
           </button>
@@ -609,12 +624,12 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
         <div className="min-w-0">
           <h2 className="font-display text-lg sm:text-xl font-bold text-[#0B1F3A] wrap-safe">
             {isScrapRoute
-              ? 'Make New Scrap Route Certificate'
+              ? 'Make New Scrap Root Certificate'
               : 'Make New Parivahan Scrappers Certificate'}
           </h2>
           <p className="text-xs sm:text-sm text-slate-600 mt-1">
             {isScrapRoute
-              ? 'Separate Scrap Route numbering pool and standalone Scrap Route PDF template.'
+              ? 'Separate Scrap Root numbering pool and standalone Scrap Root PDF template.'
               : 'Numbers are generated cryptographically and reserved atomically upon issuance.'}
           </p>
         </div>
@@ -624,7 +639,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
           <div className="flex items-center justify-between sm:justify-start gap-3 bg-slate-50 border border-slate-200 rounded-lg px-3.5 sm:px-4 py-2.5 w-full sm:w-auto min-w-0">
             <div className="text-xs min-w-0">
               <div className="text-slate-500">
-                {isScrapRoute ? 'Next Scrap Route Numbers' : 'Next Available Numbers'}
+                {isScrapRoute ? 'Next Scrap Root Numbers' : 'Next Available Numbers'}
               </div>
               <div className="font-mono font-semibold text-[#0B1F3A] mt-0.5 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5 wrap-safe">
                 {loadingCandidates && !candidates ? (
@@ -648,7 +663,19 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
             {candidateError ? (
               <button
                 type="button"
-                onClick={() => void loadCandidates(form.issueDate, selectedBrand)}
+                onClick={() =>
+                  void loadCandidates(
+                    form.issueDate,
+                    selectedBrand,
+                    candidates
+                      ? {
+                          certNumber: candidates.certificateNumber,
+                          regNumber: candidates.scrappingRegNumber,
+                        }
+                      : undefined,
+                    { isManualRefresh: true }
+                  )
+                }
                 disabled={loadingCandidates || submitting}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-red-300 bg-white hover:bg-red-50 text-xs font-semibold text-red-700 transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
               >
@@ -658,9 +685,22 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
             ) : (
               <button
                 type="button"
-                onClick={() => void loadCandidates(form.issueDate, selectedBrand)}
+                onClick={() =>
+                  void loadCandidates(
+                    form.issueDate,
+                    selectedBrand,
+                    candidates
+                      ? {
+                          certNumber: candidates.certificateNumber,
+                          regNumber: candidates.scrappingRegNumber,
+                        }
+                      : undefined,
+                    { isManualRefresh: true }
+                  )
+                }
                 disabled={loadingCandidates || submitting}
-                title="Generate new available random candidates without consuming them"
+                title="Generate a fresh unique random certificate and registration number pair"
+                aria-label="Generate fresh unique certificate and registration numbers"
                 className="p-2 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 transition-colors disabled:opacity-50 cursor-pointer shrink-0"
               >
                 <RefreshCw className={`w-4 h-4 ${loadingCandidates ? 'animate-spin' : ''}`} />
@@ -670,7 +710,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
         )}
       </div>
 
-      {/* Scrap Route PIN Verified Confirmation Banner */}
+      {/* Scrap Root PIN Verified Confirmation Banner */}
       {isScrapRoute && scrapRouteAuthorized && pinSuccess && (
         <div
           role="status"
@@ -684,7 +724,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
             type="button"
             onClick={() => setPinSuccess(null)}
             className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100 cursor-pointer shrink-0"
-            aria-label="Dismiss Scrap Route unlock confirmation"
+            aria-label="Dismiss Scrap Root unlock confirmation"
           >
             <X className="w-4 h-4" />
           </button>
@@ -700,7 +740,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
               <p className="font-semibold text-emerald-950">
                 {lastIssued.pdfFailed
                   ? 'Certificate Saved — Click Download PDF to Retry PDF Export'
-                  : `${lastIssuedBrand === 'scrap_route' ? 'Scrap Route' : 'Parivahan Scrappers'} Certificate Issued & PDF Generated (${lastIssued.pdfFileName ?? 'Official PDF'})`}
+                  : `${lastIssuedBrand === 'scrap_route' ? 'Scrap Root' : 'Parivahan Scrappers'} Certificate Issued & PDF Generated (${lastIssued.pdfFileName ?? 'Official PDF'})`}
               </p>
               <p className="text-emerald-900 mt-0.5 font-mono text-xs tabular-nums wrap-safe">
                 {lastIssued.certificate.certificateNumber} · {lastIssued.certificate.scrappingRegNumber} ·{' '}
@@ -814,10 +854,10 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
             </div>
             <div className="min-w-0">
               <h3 className="font-display font-bold text-base text-[#0B1F3A] wrap-safe">
-                Scrap Route Private PIN Required
+                Scrap Root Private PIN Required
               </h3>
               <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                Enter the private Scrap Route PIN to unlock Scrap Route certificate issuance
+                Enter the private Scrap Root PIN to unlock Scrap Root certificate issuance
                 (<span className="font-mono">SR/YY/R...</span>). Verification is checked securely on
                 the server without signing you out.
               </p>
@@ -868,7 +908,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
                     : pinErrorCode === 'SCRAP_ROUTE_PIN_INVALID_CONFIG'
                       ? 'Invalid Server PIN Configuration (HTTP 500)'
                       : pinErrorCode === 'SCRAP_ROUTE_PIN_INVALID'
-                        ? 'Incorrect Scrap Route PIN (HTTP 401)'
+                        ? 'Incorrect Scrap Root PIN (HTTP 401)'
                         : pinErrorCode === 'SCRAP_ROUTE_PIN_RATE_LIMITED'
                           ? 'PIN Verification Temporarily Paused (HTTP 429)'
                           : 'Verification Error'}
@@ -881,7 +921,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
           <form onSubmit={handleVerifyScrapRoutePin} className="mt-4 space-y-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Scrap Route Private PIN
+                Scrap Root Private PIN
               </label>
               <input
                 type="password"
@@ -893,7 +933,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
                 spellCheck={false}
                 value={pinInput}
                 onChange={(e) => setPinInput(e.target.value)}
-                placeholder="Enter private Scrap Route PIN"
+                placeholder="Enter private Scrap Root PIN"
                 className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 bg-white text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#065F46] focus:border-[#065F46]"
               />
             </div>
@@ -912,7 +952,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
                 className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 sm:py-2 rounded-lg bg-[#065F46] hover:bg-[#064E3B] text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
               >
                 <ShieldCheck className="w-4 h-4 shrink-0" />
-                {verifyingPin ? 'Verifying PIN...' : 'Unlock Scrap Route Mode'}
+                {verifyingPin ? 'Verifying PIN...' : 'Unlock Scrap Root Mode'}
               </button>
             </div>
           </form>
@@ -1291,7 +1331,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
                     <div className="text-[11px] text-slate-500">Brand &amp; Status</div>
                     <div className="font-semibold text-slate-800">
                       {duplicateMatch.existingBrand === 'scrap_route'
-                        ? 'Scrap Route'
+                        ? 'Scrap Root'
                         : 'Parivahan Scrappers'}{' '}
                       ·{' '}
                       {duplicateMatch.existingStatus === 'SOFT_DELETED'
@@ -1431,7 +1471,7 @@ export const CreateCertificateForm: React.FC<CreateCertificateFormProps> = React
                   : duplicateMatch && showOverridePanel
                     ? 'Issue via Owner Exception'
                     : isScrapRoute
-                      ? 'Issue Scrap Route Certificate'
+                      ? 'Issue Scrap Root Certificate'
                       : 'Issue Parivahan Certificate'}
               </span>
             </button>

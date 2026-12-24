@@ -384,7 +384,8 @@ export class SupabaseStore implements RegistryStore {
   private async fetchAllRows<T extends Record<string, unknown>>(
     table: string,
     orderCol?: string,
-    ascending = false
+    ascending = false,
+    tiebreakerCol?: string
   ): Promise<T[]> {
     const pageSize = 1000;
     const maxPages = 500; // hard safety cap = 500,000 rows
@@ -396,6 +397,9 @@ export class SupabaseStore implements RegistryStore {
       let query = this.client.from(table).select('*');
       if (orderCol) {
         query = query.order(orderCol, { ascending });
+      }
+      if (tiebreakerCol && tiebreakerCol !== orderCol) {
+        query = query.order(tiebreakerCol, { ascending: true });
       }
       const { data, error } = await query.range(from, to);
       if (error) {
@@ -414,16 +418,24 @@ export class SupabaseStore implements RegistryStore {
   async ping(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
     const start = Date.now();
     try {
-      const { error } = await this.client
+      const { error, status, statusText } = await this.client
         .from('settings')
-        .select('id', { head: true, count: 'exact' })
+        .select('id')
         .limit(1);
       const latencyMs = Date.now() - start;
       if (error) {
+        const pgCode = extractPgErrorCode(error);
+        const hint =
+          error && typeof error === 'object' && 'hint' in error && (error as { hint?: unknown }).hint
+            ? ` (${String((error as { hint: unknown }).hint)})`
+            : '';
+        const detail = sanitizeSupabaseError(error) || statusText || 'Unknown error';
+        const prefix = status ? `HTTP ${status}` : 'Error';
+        const codePart = pgCode ? ` [${pgCode}]` : '';
         return {
           ok: false,
           latencyMs,
-          message: `Supabase health check failed: ${sanitizeSupabaseError(error)}`,
+          message: `Supabase health check failed: ${prefix}${codePart}: ${detail}${sanitizeSupabaseError(hint, 160)}`,
         };
       }
       return {
@@ -755,6 +767,38 @@ export class SupabaseStore implements RegistryStore {
     return Boolean(data);
   }
 
+  async hasCertificateWithCertNumber(certNumber: string): Promise<boolean> {
+    const normalized = certNumber.trim().toUpperCase();
+    if (!normalized) return false;
+    const { data, error } = await this.client
+      .from('certificates')
+      .select('id')
+      .eq('certificate_number', normalized)
+      .maybeSingle();
+    if (error) {
+      throw new Error(
+        `Supabase hasCertificateWithCertNumber failed: ${sanitizeSupabaseError(error)}`
+      );
+    }
+    return Boolean(data);
+  }
+
+  async hasCertificateWithScrappingReg(regNumber: string): Promise<boolean> {
+    const normalized = regNumber.trim().toUpperCase();
+    if (!normalized) return false;
+    const { data, error } = await this.client
+      .from('certificates')
+      .select('id')
+      .eq('scrapping_reg_number', normalized)
+      .maybeSingle();
+    if (error) {
+      throw new Error(
+        `Supabase hasCertificateWithScrappingReg failed: ${sanitizeSupabaseError(error)}`
+      );
+    }
+    return Boolean(data);
+  }
+
   async getReservedCounts(): Promise<{ certCount: number; regCount: number }> {
     const [certRes, regRes] = await Promise.all([
       this.client
@@ -781,8 +825,8 @@ export class SupabaseStore implements RegistryStore {
     regNumbers: ReservedRegNumberRecord[];
   }> {
     const [certRows, regRows] = await Promise.all([
-      this.fetchAllRows<Record<string, unknown>>('reserved_certificate_numbers'),
-      this.fetchAllRows<Record<string, unknown>>('reserved_scrapping_numbers'),
+      this.fetchAllRows<Record<string, unknown>>('reserved_certificate_numbers', 'certificate_number', true),
+      this.fetchAllRows<Record<string, unknown>>('reserved_scrapping_numbers', 'scrapping_reg_number', true),
     ]);
     return {
       certNumbers: certRows.map((r) => ({
@@ -821,7 +865,11 @@ export class SupabaseStore implements RegistryStore {
   }
 
   async getAllVehicleRegistrationRecords(): Promise<VehicleRegistrationRegistryRecord[]> {
-    const rows = await this.fetchAllRows<Record<string, unknown>>('vehicle_registration_registry');
+    const rows = await this.fetchAllRows<Record<string, unknown>>(
+      'vehicle_registration_registry',
+      'normalized_reg_number',
+      true
+    );
     return rows.map(mapVehicleRegistryRow);
   }
 
@@ -946,7 +994,8 @@ export class SupabaseStore implements RegistryStore {
     const rows = await this.fetchAllRows<Record<string, unknown>>(
       'certificate_versions',
       'recorded_at',
-      false
+      false,
+      'id'
     );
     return rows.map(mapVersionRow);
   }
@@ -997,7 +1046,8 @@ export class SupabaseStore implements RegistryStore {
     const rows = await this.fetchAllRows<Record<string, unknown>>(
       'certificates',
       'created_at',
-      false
+      false,
+      'id'
     );
     return rows.map(mapCertificateRow);
   }
@@ -1057,6 +1107,16 @@ export class SupabaseStore implements RegistryStore {
     return (data ?? []).map((r) => mapAuditRow(r as Record<string, unknown>));
   }
 
+  async getAllAuditLogs(): Promise<AuditLogEntry[]> {
+    const rows = await this.fetchAllRows<Record<string, unknown>>(
+      'audit_logs',
+      'timestamp',
+      false,
+      'id'
+    );
+    return rows.map(mapAuditRow);
+  }
+
   // Backups (Gzipped Chunked Snapshots with SHA-256 Read-Back Verification)
   async createBackup(
     createdBy: string,
@@ -1067,7 +1127,7 @@ export class SupabaseStore implements RegistryStore {
       this.getAllReservedNumbers(),
       this.getAllVehicleRegistrationRecords(),
       this.getAllCertificateVersions(),
-      this.getAuditLogs(500),
+      this.getAllAuditLogs(),
       this.getSettings(),
     ]);
 
@@ -1215,15 +1275,42 @@ export class SupabaseStore implements RegistryStore {
     }
     if (!meta) throw new Error('Backup snapshot not found.');
 
-    const { data: chunks, error: chunkErr } = await this.client
-      .from('database_backup_chunks')
-      .select('chunk_index, data_base64')
-      .eq('backup_id', backupId)
-      .order('chunk_index', { ascending: true });
-    if (chunkErr) {
-      throw new Error(`Supabase getBackupDownload chunks failed: ${sanitizeSupabaseError(chunkErr)}`);
+    const expectedChunkCount = Number((meta as Record<string, unknown>).chunk_count ?? 0);
+    const pageSize = 500;
+    const maxPages = 1000;
+    const chunkRows: Array<{ chunk_index: number; data_base64: string }> = [];
+
+    for (let page = 0; page < maxPages; page++) {
+      const from = page * pageSize;
+      const to = from + pageSize - 1;
+      const { data: pageData, error: chunkErr } = await this.client
+        .from('database_backup_chunks')
+        .select('chunk_index, data_base64')
+        .eq('backup_id', backupId)
+        .order('chunk_index', { ascending: true })
+        .range(from, to);
+      if (chunkErr) {
+        throw new Error(`Supabase getBackupDownload chunks failed: ${sanitizeSupabaseError(chunkErr)}`);
+      }
+      const rows = (pageData ?? []) as Array<{ chunk_index: number; data_base64: string }>;
+      chunkRows.push(...rows);
+      if (rows.length < pageSize) break;
     }
-    const chunkStrings = (chunks ?? []).map((c) => String((c as Record<string, unknown>).data_base64));
+
+    if (expectedChunkCount > 0 && chunkRows.length !== expectedChunkCount) {
+      throw new Error(
+        `Backup snapshot ${backupId} is incomplete: expected ${expectedChunkCount} chunk(s), received ${chunkRows.length}.`
+      );
+    }
+    for (let i = 0; i < chunkRows.length; i++) {
+      if (Number(chunkRows[i].chunk_index) !== i) {
+        throw new Error(
+          `Backup snapshot ${backupId} chunk sequence is corrupted at index ${i} (found ${chunkRows[i].chunk_index}).`
+        );
+      }
+    }
+
+    const chunkStrings = chunkRows.map((c) => String(c.data_base64));
     const payloadJson = decodeBackupPayloadChunks(chunkStrings);
     return {
       filename: `parivahan_backup_${backupId}.json`,
@@ -1383,5 +1470,65 @@ export class SupabaseStore implements RegistryStore {
         ...(r.code ? { code: String(r.code) } : {}),
       };
     });
+  }
+
+  async getAllIdempotencyRecords(): Promise<
+    Array<{
+      key: string;
+      certificateId: string;
+      certificateNumber: string;
+      requestFingerprint?: string;
+      createdAt: string;
+    }>
+  > {
+    const rows = await this.fetchAllRows<Record<string, unknown>>(
+      'idempotency_keys',
+      'created_at',
+      false,
+      'key'
+    );
+    return rows.map((r) => ({
+      key: String(r.key),
+      certificateId: String(r.certificate_id),
+      certificateNumber: String(r.certificate_number),
+      ...(r.request_fingerprint ? { requestFingerprint: String(r.request_fingerprint) } : {}),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  async getAllDriveSyncLogs(): Promise<DriveSyncLog[]> {
+    const rows = await this.fetchAllRows<Record<string, unknown>>(
+      'drive_sync_logs',
+      'attempted_at',
+      false,
+      'id'
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      certificateId: String(r.certificate_id),
+      certificateNumber: String(r.certificate_number),
+      attemptedAt: String(r.attempted_at),
+      status: String(r.status) as DriveSyncState,
+      ...(r.drive_file_id ? { driveFileId: String(r.drive_file_id) } : {}),
+      ...(r.error_message ? { errorMessage: String(r.error_message) } : {}),
+      attemptCount: Number(r.attempt_count ?? 1),
+    }));
+  }
+
+  async getAllSystemErrors(): Promise<SystemErrorLog[]> {
+    const rows = await this.fetchAllRows<Record<string, unknown>>(
+      'system_errors',
+      'timestamp',
+      false,
+      'id'
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      timestamp: String(r.timestamp),
+      route: String(r.route),
+      method: String(r.method),
+      message: String(r.message),
+      ...(r.code ? { code: String(r.code) } : {}),
+    }));
   }
 }

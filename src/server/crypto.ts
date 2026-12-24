@@ -28,8 +28,25 @@ function stripWrappingQuotes(value: string | undefined): string {
  *    identical across every server instance and never exposed to clients.
  * 3. Local dev/staging fallback: process-local random secret.
  */
+const HEX64_REGEX = /^[0-9a-fA-F]{64}$/;
+
+export function isStrictSessionSecretRequired(): boolean {
+  return String(process.env.REQUIRE_STRICT_SESSION_SECRET || '').trim().toLowerCase() === 'true';
+}
+
 function getSessionSecret(): Buffer {
   const configured = stripWrappingQuotes(process.env.ADMIN_SESSION_SECRET);
+  if (isStrictSessionSecretRequired()) {
+    if (!HEX64_REGEX.test(configured)) {
+      const err = new Error(
+        'Server session secret (ADMIN_SESSION_SECRET) must be configured as a dedicated 64-character hexadecimal string.'
+      ) as Error & { code?: string };
+      err.code = 'SESSION_SECRET_INVALID_OR_MISSING';
+      throw err;
+    }
+    return crypto.createHash('sha256').update(configured).digest();
+  }
+
   if (configured.length >= 16) {
     return crypto.createHash('sha256').update(configured).digest();
   }
@@ -51,17 +68,26 @@ function getSessionSecret(): Buffer {
 export function getSessionSecretStatus(): {
   status: 'configured' | 'missing';
   activeFallback: 'none' | 'supabase_service_role_hmac' | 'ephemeral_dev_only';
+  strongHex64: boolean;
 } {
   const configured = stripWrappingQuotes(process.env.ADMIN_SESSION_SECRET);
   if (configured.length >= 16) {
-    return { status: 'configured', activeFallback: 'none' };
+    return {
+      status: 'configured',
+      activeFallback: 'none',
+      strongHex64: HEX64_REGEX.test(configured),
+    };
   }
   const sbUrl = stripWrappingQuotes(process.env.SUPABASE_URL);
   const sbKey = stripWrappingQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY);
   if (sbUrl && sbKey.length >= 24) {
-    return { status: 'missing', activeFallback: 'supabase_service_role_hmac' };
+    return {
+      status: 'missing',
+      activeFallback: 'supabase_service_role_hmac',
+      strongHex64: false,
+    };
   }
-  return { status: 'missing', activeFallback: 'ephemeral_dev_only' };
+  return { status: 'missing', activeFallback: 'ephemeral_dev_only', strongHex64: false };
 }
 
 export function generateSessionId(): string {
@@ -424,7 +450,7 @@ export function computeCanonicalHash(
   >
 ): string {
   // Preserve 100% backward compatibility with all existing Parivahan certificate hashes
-  // while cryptographically binding brand identity on Scrap Route certificates.
+  // while cryptographically binding brand identity on Scrap Root certificates.
   const isScrapRoute = resolveCertificateBrand(cert) === 'scrap_route';
   const canonicalPayload = {
     ...(isScrapRoute ? { brand: 'SCRAP_ROUTE' } : {}),

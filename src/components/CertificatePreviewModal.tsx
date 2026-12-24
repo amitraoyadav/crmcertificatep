@@ -169,7 +169,7 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
   const brand = getCertificateBrand(certificate);
   const isScrapRoute = brand === 'scrap_route';
   const brandHeaderName = isScrapRoute ? SCRAP_ROUTE_HEADER_NAME : COMPANY_HEADER_NAME;
-  const brandProseName = isScrapRoute ? 'Scrap Route' : 'Parivahan Scrappers';
+  const brandProseName = isScrapRoute ? 'Scrap Root' : 'Parivahan Scrappers';
 
   const borderTone = 'border-[#0D2847]';
   const primaryTextTone = 'text-[#0D2847]';
@@ -711,7 +711,7 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
               ) : (
                 <div className={`border-[2.5px] ${borderTone} p-[4px]`}>
                   <div className={`border ${borderTone} px-5 sm:px-7 py-5 relative overflow-hidden bg-white`}>
-                    {/* Subtle Circular Watermark (Scrap Route isolated branch) */}
+                    {/* Subtle Circular Watermark (Scrap Root isolated branch) */}
                     {isScrapRoute ? (
                     <svg
                       viewBox="0 0 400 400"
@@ -1098,7 +1098,7 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
                     </div>
                   </div>
 
-                  {/* Bottom Verification Statement Box (Scrap Route ONLY) */}
+                  {/* Bottom Verification Statement Box (Scrap Root ONLY) */}
                   {isScrapRoute && (
                     <div className="mt-4 border border-[#B4CBE5] border-l-[4px] border-l-[#0D2847] bg-[#F4F8FC]/75 px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <div className="min-w-0 flex-1">

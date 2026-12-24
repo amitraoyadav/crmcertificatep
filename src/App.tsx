@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -14,6 +14,7 @@ import type { AuthStatusResponse, CertificateRecord, SessionInfo } from './share
 import { api, ApiError, setMemoryScrapRouteToken, setMemoryToken } from './lib/api';
 import { CreateCertificateForm } from './components/CreateCertificateForm';
 import { LoginView } from './components/LoginView';
+import { PublicVerifyView } from './components/PublicVerifyView';
 import { RecentCertificatesPanel } from './components/RecentCertificatesPanel';
 
 const AdminDashboard = lazy(() =>
@@ -29,23 +30,34 @@ const MakerEditCertificateModal = lazy(() =>
     default: m.MakerEditCertificateModal,
   }))
 );
-const PublicVerifyView = lazy(() =>
-  import('./components/PublicVerifyView').then((m) => ({ default: m.PublicVerifyView }))
-);
+
+type AppPage = 'root' | 'verify' | 'login' | 'portal' | 'admin';
 
 interface RouteState {
-  isVerifyRoute: boolean;
+  page: AppPage;
   certNumber: string;
   token: string;
 }
 
 function parseRoute(): RouteState {
-  const pathname = window.location.pathname;
+  const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(window.location.search);
   const certNumber = params.get('certificateNumber') || '';
   const token = params.get('token') || '';
-  const isVerifyRoute = pathname === '/verify' || Boolean(certNumber);
-  return { isVerifyRoute, certNumber, token };
+  if (pathname === '/verify' || Boolean(certNumber)) {
+    return { page: 'verify', certNumber, token };
+  }
+  if (pathname === '/login') {
+    return { page: 'login', certNumber: '', token: '' };
+  }
+  if (pathname === '/portal') {
+    return { page: 'portal', certNumber: '', token: '' };
+  }
+  if (pathname === '/admin') {
+    return { page: 'admin', certNumber: '', token: '' };
+  }
+  // Root (/) renders the original certificate application front page
+  return { page: 'root', certNumber: '', token: '' };
 }
 
 const ViewLoadingFallback: React.FC<{ label?: string }> = ({ label = 'Loading workspace...' }) => (
@@ -101,7 +113,11 @@ export default function App() {
     }
   }, []);
 
+  const inFlightRecentRef = useRef(false);
+
   const loadRecentForMaker = useCallback(async (opts?: { silent?: boolean }) => {
+    if (inFlightRecentRef.current) return;
+    inFlightRecentRef.current = true;
     if (!opts?.silent) {
       setLoadingRecent(true);
     }
@@ -119,6 +135,7 @@ export default function App() {
       const detail = err instanceof ApiError ? ` (${err.message})` : '';
       setMakerSyncError(`SYNC ERROR — EXISTING DATABASE RECORDS HAVE BEEN PRESERVED.${detail}`);
     } finally {
+      inFlightRecentRef.current = false;
       if (!opts?.silent) {
         setLoadingRecent(false);
       }
@@ -160,14 +177,57 @@ export default function App() {
     if (token) qs.set('token', token);
     const nextUrl = qs.toString() ? `/verify?${qs.toString()}` : '/verify';
     window.history.pushState({}, '', nextUrl);
-    setRoute({ isVerifyRoute: true, certNumber, token });
+    setRoute({ page: 'verify', certNumber, token });
   }, []);
 
-  const navigateToPortal = useCallback(() => {
+  const navigateToLogin = useCallback((replace = false) => {
     setMobileMenuOpen(false);
-    window.history.pushState({}, '', '/');
-    setRoute({ isVerifyRoute: false, certNumber: '', token: '' });
+    if (replace) {
+      window.history.replaceState({}, '', '/login');
+    } else {
+      window.history.pushState({}, '', '/login');
+    }
+    setRoute({ page: 'login', certNumber: '', token: '' });
   }, []);
+
+  const navigateToPortal = useCallback((replace = false) => {
+    setMobileMenuOpen(false);
+    if (replace) {
+      window.history.replaceState({}, '', '/portal');
+    } else {
+      window.history.pushState({}, '', '/portal');
+    }
+    setRoute({ page: 'portal', certNumber: '', token: '' });
+  }, []);
+
+  const navigateToAdmin = useCallback((replace = false) => {
+    setMobileMenuOpen(false);
+    if (replace) {
+      window.history.replaceState({}, '', '/admin');
+    } else {
+      window.history.pushState({}, '', '/admin');
+    }
+    setRoute({ page: 'admin', certNumber: '', token: '' });
+  }, []);
+
+  // Keep authenticated staff routes strictly role-aligned
+  useEffect(() => {
+    if (loadingAuth || !session) return;
+    if (route.page === 'root' || route.page === 'login') {
+      if (session.role === 'main_admin') {
+        navigateToAdmin(true);
+      } else {
+        navigateToPortal(true);
+      }
+    } else if (route.page === 'admin' && session.role !== 'main_admin') {
+      setMakerNotice(
+        'Main Core Admin access requires separate unlock. You remain in the Certificate Maker portal.'
+      );
+      navigateToPortal(true);
+    } else if (route.page === 'portal' && session.role === 'main_admin') {
+      navigateToAdmin(true);
+    }
+  }, [loadingAuth, session, route.page, navigateToAdmin, navigateToPortal]);
 
   const handleSessionExpired = useCallback(() => {
     setMobileMenuOpen(false);
@@ -195,8 +255,9 @@ export default function App() {
     setMakerLastSyncedAt(null);
     setMakerSyncError(null);
     setSessionExpiredNotice(null);
+    navigateToLogin();
     await loadAuthStatus();
-  }, [loadAuthStatus]);
+  }, [loadAuthStatus, navigateToLogin]);
 
   const handleMakerDelete = useCallback(
     async (cert: CertificateRecord) => {
@@ -223,6 +284,7 @@ export default function App() {
       setShowAdminUnlockModal(false);
       setMobileMenuOpen(false);
       setUnlockPassword('');
+      navigateToAdmin();
     } catch (err) {
       setUnlockError(err instanceof ApiError ? err.message : 'Main Core Admin unlock failed.');
     } finally {
@@ -257,43 +319,74 @@ export default function App() {
     void loadRecentForMaker();
   }, [loadRecentForMaker]);
 
-  // Public QR Verification Route (No Login Required)
-  if (route.isVerifyRoute) {
+  // Public Certificate Verification (/verify): ALWAYS renders Verify Certificate ONLY.
+  // Never exposes Login Portal, Maker Login, Admin Login, dashboard, or database details.
+  if (route.page === 'verify') {
     return (
-      <Suspense fallback={<ViewLoadingFallback label="Loading verification portal..." />}>
-        <PublicVerifyView
-          initialCertNumber={route.certNumber}
-          initialToken={route.token}
-          onBackToPortal={navigateToPortal}
-        />
-      </Suspense>
+      <PublicVerifyView
+        initialCertNumber={route.certNumber}
+        initialToken={route.token}
+      />
     );
   }
 
-  if (loadingAuth || !authStatus) {
+  if (loadingAuth) {
     return (
       <div className="min-h-screen w-full max-w-full bg-slate-50 flex items-center justify-center p-6">
         <div className="text-center">
           <div className="w-10 h-10 rounded-lg bg-[#0B1F3A] text-white font-display font-bold text-sm flex items-center justify-center mx-auto">
             PS
           </div>
-          <p className="text-sm text-slate-600 mt-3">Connecting to Parivahan Scrappers Registry...</p>
+          <p className="text-sm text-slate-600 mt-3">Loading Parivahan Scrappers...</p>
         </div>
       </div>
     );
   }
 
-  // Unauthenticated Front-Page Login & First-Run Setup
+  if (!authStatus) {
+    return (
+      <div className="min-h-screen w-full max-w-full bg-slate-50 flex items-center justify-center p-6">
+        <div className="max-w-sm w-full bg-white border border-slate-200 rounded-xl p-6 text-center shadow-xs space-y-3">
+          <div className="w-10 h-10 rounded-lg bg-[#0B1F3A] text-white font-display font-bold text-sm flex items-center justify-center mx-auto">
+            PS
+          </div>
+          <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+            Unable to Reach Staff Portal
+          </h2>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Could not verify authentication status. Please check your connection and retry.
+          </p>
+          <button
+            type="button"
+            onClick={() => void loadAuthStatus()}
+            className="w-full py-2.5 px-4 rounded-lg bg-[#0B1F3A] hover:bg-[#132f57] text-white text-sm font-semibold cursor-pointer"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Original Certificate Application Front Page & Staff Login Gate (/, /login, /portal, /admin)
   if (!session) {
+    const initialTab = route.page === 'admin' ? 'admin' : 'maker';
     return (
       <LoginView
+        key={initialTab}
         authStatus={authStatus}
+        initialTab={initialTab}
         initialNotice={sessionExpiredNotice}
         onAuthenticated={(newSession) => {
           setSessionExpiredNotice(null);
           setMemoryScrapRouteToken(null);
           setScrapRouteAuthorized(false);
           setSession(newSession);
+          if (newSession.role === 'main_admin') {
+            navigateToAdmin();
+          } else {
+            navigateToPortal();
+          }
         }}
         onBootstrapComplete={loadAuthStatus}
         onOpenPublicVerify={() => navigateToVerify()}

@@ -4,11 +4,11 @@ import type { CertificateBrand, CertificateRecord } from '../shared/types';
 import { formatChassisOrEngine } from '../shared/vehicleData';
 
 export const COMPANY_HEADER_NAME = 'PARIVAHAN SCRAPPERS';
-export const COMPANY_BOTTOM_SUBTITLE = 'A UNIT OF SCRAP ROUTE';
-export const SCRAP_ROUTE_HEADER_NAME = 'SCRAP ROUTE';
-export const SCRAP_ROUTE_UNIT_SUBTITLE = 'A UNIT OF SCRAP ROUTE (VERIFIED)';
+export const COMPANY_BOTTOM_SUBTITLE = 'A UNIT OF SCRAP ROOT';
+export const SCRAP_ROUTE_HEADER_NAME = 'SCRAP ROOT';
+export const SCRAP_ROUTE_UNIT_SUBTITLE = 'A UNIT OF SCRAP ROOT (VERIFIED)';
 export const SCRAP_ROUTE_ISSUER_DESCRIPTION =
-  'This certificate is issued by PARIVAHAN SCRAPPERS, A UNIT OF SCRAP ROUTE (VERIFIED), confirming the receipt of the mentioned vehicle for responsible dismantling and environmentally sound recycling.';
+  'This certificate is issued by PARIVAHAN SCRAPPERS, A UNIT OF SCRAP ROOT (VERIFIED), confirming the receipt of the mentioned vehicle for responsible dismantling and environmentally sound recycling.';
 export const COMPANY_ADDRESS_LINE = 'B12, Dwarka, New Delhi.';
 export const COMPANY_PHONE_LINE = '8506925495';
 export const COMPANY_WEBSITE_LINE = 'https://parivahanscrappers.netlify.app/';
@@ -22,16 +22,29 @@ export function getCertificateBrand(
   return cert.certificateNumber?.toUpperCase().startsWith('SR/') ? 'scrap_route' : 'parivahan';
 }
 
+function resolveSafeVerificationBase(customDomain?: string): string {
+  const raw = customDomain?.trim() || '';
+  if (raw) {
+    if (!/^(?:javascript|data|vbscript):/i.test(raw)) {
+      const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+      try {
+        const parsed = new URL(withScheme);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+        }
+      } catch {
+        // fall through to window.location.origin
+      }
+    }
+  }
+  return typeof window !== 'undefined' ? window.location.origin : '';
+}
+
 export function buildVerificationUrl(
   cert: Pick<CertificateRecord, 'certificateNumber' | 'qrToken'>,
   customDomain?: string
 ): string {
-  const base = customDomain?.trim()
-    ? customDomain.replace(/\/+$/, '')
-    : typeof window !== 'undefined'
-      ? window.location.origin
-      : '';
-
+  const base = resolveSafeVerificationBase(customDomain);
   const qs = new URLSearchParams({
     certificateNumber: cert.certificateNumber,
     token: cert.qrToken,
@@ -78,8 +91,9 @@ export async function generateQrDataUrl(url: string): Promise<string> {
 
 export function formatDisplayDate(isoDate: string): string {
   if (!isoDate) return '-';
-  const parts = isoDate.split('-');
-  if (parts.length !== 3) return isoDate;
+  const datePart = String(isoDate).trim().slice(0, 10);
+  const parts = datePart.split('-');
+  if (parts.length !== 3 || !/^\d{4}$/.test(parts[0])) return String(isoDate);
   return `${parts[2]}-${parts[1]}-${parts[0]}`;
 }
 
@@ -95,7 +109,7 @@ export interface PdfBrandingOptions {
   unhideChassisEngine?: boolean;
   /**
    * Optional real verification status returned by the existing /api/verify endpoint.
-   * Only rendered on Scrap Route PDFs when confirmed === true; never fabricated.
+   * Only rendered on Scrap Root PDFs when confirmed === true; never fabricated.
    */
   verificationStatus?: PdfVerificationStatus;
 }
@@ -420,7 +434,7 @@ function drawGlobeIcon(doc: jsPDF, cx: number, cy: number, r: number, color: Rgb
 }
 
 /**
- * Draws a subtle circular verification badge with a crisp white checkmark (used on Scrap Route PDF).
+ * Draws a subtle circular verification badge with a crisp white checkmark (used on Scrap Root PDF).
  */
 function drawVerifiedCheckBadge(
   doc: jsPDF,
@@ -442,7 +456,7 @@ function drawVerifiedCheckBadge(
 }
 
 /**
- * Draws the complete, unclipped 360-degree circular PARIVAHAN SCRAPPERS watermark for Scrap Route PDFs.
+ * Draws the complete, unclipped 360-degree circular PARIVAHAN SCRAPPERS watermark for Scrap Root PDFs.
  * Centered at (105, 188) with outerR = 79.0mm (spanning x = 26..184mm, y = 109..267mm) so the full
  * seal extends behind Section A, Section B, Section C, Terms, Signature area, and Lower Verification Box
  * while staying well inside the page borders and keeping both curved branding arcs clear of QR boxes.
@@ -541,7 +555,7 @@ function drawScrapRouteCircularWatermark(
 }
 
 /**
- * Draws a section header bar with subtle translucent fill on Scrap Route so the full-circle
+ * Draws a section header bar with subtle translucent fill on Scrap Root so the full-circle
  * watermark stays visibly continuous behind header bands while borders and text remain 100% crisp.
  */
 function drawSectionHeaderBar(
@@ -622,7 +636,7 @@ function drawCircularWatermark(
   doc.setLineWidth(0.35);
   doc.circle(cx, cy, centerRingR, 'S');
 
-  // Curved text along top arc: brand name (PARIVAHAN SCRAPPERS or SCRAP ROUTE)
+  // Curved text along top arc: brand name (PARIVAHAN SCRAPPERS or SCRAP ROOT)
   doc.setTextColor(...palette.watermarkText);
   doc.setFont('times', 'bold');
   doc.setFontSize(14.0);
@@ -912,7 +926,7 @@ export function assertAuthoritativeCertificateRecord(cert: CertificateRecord): v
   const certNoUpper = cert.certificateNumber.trim().toUpperCase();
   if (brand === 'scrap_route' && !certNoUpper.startsWith('SR/')) {
     throw new Error(
-      `Cannot generate PDF: Scrap Route brand mismatch for certificate number ${cert.certificateNumber}.`
+      `Cannot generate PDF: Scrap Root brand mismatch for certificate number ${cert.certificateNumber}.`
     );
   }
   if (brand === 'parivahan' && certNoUpper.startsWith('SR/')) {
@@ -1270,7 +1284,7 @@ function drawParivahanEcoBadges(
 
 /**
  * Draws the justified introductory paragraph for the Parivahan Scrappers reference layout,
- * retaining bold "PARIVAHAN SCRAPPERS (A UNIT OF SCRAP ROUTE (VERIFIED))".
+ * retaining bold "PARIVAHAN SCRAPPERS (A UNIT OF SCRAP ROOT (VERIFIED))".
  */
 function drawParivahanReferenceIntro(
   doc: jsPDF,
@@ -1570,7 +1584,7 @@ async function renderParivahanReferencePdf(
     0.28
   );
 
-  // Introductory Paragraph (contains PARIVAHAN SCRAPPERS (A UNIT OF SCRAP ROUTE (VERIFIED)) ONLY here)
+  // Introductory Paragraph (contains PARIVAHAN SCRAPPERS (A UNIT OF SCRAP ROOT (VERIFIED)) ONLY here)
   drawParivahanReferenceIntro(doc, contentX + 1.0, 84.2, contentW - 2.0, navy);
 
   // =========================================================================
@@ -2056,7 +2070,7 @@ export async function buildCertificatePdfDoc(
   const doc = new JsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
   // Permanent default Parivahan Scrappers layout (approved visual reference);
-  // Scrap Route branch below remains completely isolated and untouched.
+  // Scrap Root branch below remains completely isolated and untouched.
   if (!isScrapRoute) {
     return renderParivahanReferencePdf(doc, cert, options);
   }
@@ -2101,7 +2115,7 @@ export async function buildCertificatePdfDoc(
     doc.setTextColor(...palette.leafGreen);
     doc.text(SCRAP_ROUTE_UNIT_SUBTITLE, contentX, 22.1, { charSpace: 0.28 });
 
-    // Contact rows spaced cleanly below the verified subtitle (no Netlify website on Scrap Route)
+    // Contact rows spaced cleanly below the verified subtitle (no Netlify website on Scrap Root)
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8.3);
     doc.setTextColor(...palette.inkDark);
@@ -2265,7 +2279,7 @@ export async function buildCertificatePdfDoc(
   doc.setTextColor(...palette.sectionText);
   doc.text('A. OWNER DETAILS', contentX + 2.6, secAY + 4.15);
 
-  // Section A Table Body (transparent on Scrap Route so full circular watermark stays unclipped)
+  // Section A Table Body (transparent on Scrap Root so full circular watermark stays unclipped)
   const ownerBodyY = secAY + secAHdrH;
   doc.setDrawColor(...palette.tableBorder);
   doc.setLineWidth(0.3);
@@ -2357,7 +2371,7 @@ export async function buildCertificatePdfDoc(
   const qrPanelW = contentRight - qrPanelX; // 46.2mm
   const qrCenterX = qrPanelX + qrPanelW / 2; // 177.9mm
 
-  // Standard Parivahan keeps its existing white fill behavior; Scrap Route keeps the table
+  // Standard Parivahan keeps its existing white fill behavior; Scrap Root keeps the table
   // interior transparent so the complete circular watermark remains continuously visible.
   if (!isScrapRoute) {
     doc.setFillColor(255, 255, 255);
@@ -2547,7 +2561,7 @@ export async function buildCertificatePdfDoc(
   doc.text('C. TERMS & CERTIFICATIONS', contentX + 2.6, secCY + 3.9);
 
   const extraTermStep = Number((savedSpace * 0.06).toFixed(2));
-  const brandProseName = isScrapRoute ? 'Scrap Route' : 'Parivahan Scrappers';
+  const brandProseName = isScrapRoute ? 'Scrap Root' : 'Parivahan Scrappers';
   const terms: Array<{ num: string; text: string; y: number }> = [
     {
       num: '1',
@@ -2598,8 +2612,8 @@ export async function buildCertificatePdfDoc(
   const authBaseY = Number((secCY + 36.9 + extraTermStep * 3 + savedSpace * 0.25).toFixed(2));
 
   if (isScrapRoute) {
-    // Scrap Route Bottom Signature Section (Location 3 of 3):
-    // PARIVAHAN SCRAPPERS / A UNIT OF SCRAP ROUTE (VERIFIED) / Signature / Authorised Signatory
+    // Scrap Root Bottom Signature Section (Location 3 of 3):
+    // PARIVAHAN SCRAPPERS / A UNIT OF SCRAP ROOT (VERIFIED) / Signature / Authorised Signatory
     doc.setFont('times', 'bold');
     doc.setFontSize(9.2);
     doc.setTextColor(...palette.primary);
@@ -2658,7 +2672,7 @@ export async function buildCertificatePdfDoc(
     doc.text('a Better Future.', greenBoxCx, greenBoxY + 14.8, { align: 'center' });
 
     // =========================================================================
-    // 10B. BOTTOM VERIFICATION STATEMENT BOX (SCRAP ROUTE ONLY)
+    // 10B. BOTTOM VERIFICATION STATEMENT BOX (SCRAP ROOT ONLY)
     // =========================================================================
     const verifyBoxY = 259.6;
     const verifyBoxH = 21.6;

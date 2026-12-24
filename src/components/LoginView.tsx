@@ -14,6 +14,7 @@ import { api, ApiError } from '../lib/api';
 interface LoginViewProps {
   authStatus: AuthStatusResponse;
   initialNotice?: string | null;
+  initialTab?: AuthTab;
   onAuthenticated: (session: SessionInfo) => void;
   onBootstrapComplete: () => Promise<void>;
   onOpenPublicVerify: () => void;
@@ -24,11 +25,12 @@ type AuthTab = 'maker' | 'admin';
 export const LoginView: React.FC<LoginViewProps> = ({
   authStatus,
   initialNotice,
+  initialTab = 'maker',
   onAuthenticated,
   onBootstrapComplete,
   onOpenPublicVerify,
 }) => {
-  const [activeTab, setActiveTab] = useState<AuthTab>('maker');
+  const [activeTab, setActiveTab] = useState<AuthTab>(initialTab);
 
   // Maker Login state
   const [username, setUsername] = useState('');
@@ -163,7 +165,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           <section className="lg:col-span-5 min-w-0 bg-[#0B1F3A] text-white p-5 sm:p-8 lg:p-10 flex flex-col justify-between">
             <div>
               <p className="text-xs font-medium text-emerald-300 tracking-wide mb-3">
-                Authorized RVSF Certificate Registry
+                Authorized RVSF Certificate Registry · A Unit of SCRAP ROOT
               </p>
               <h1 className="font-display text-2xl lg:text-3xl font-bold leading-tight text-balance">
                 Vehicle Scrapping Certificate Management

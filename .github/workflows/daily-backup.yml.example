@@ -1,0 +1,91 @@
+# Rename this file to .github/workflows/daily-backup.yml ONLY after configuring
+# GitHub Actions repository secrets:
+#   PROD_APP_URL   (e.g. https://your-production-domain.example — no trailing slash)
+#   CRON_SECRET    (must match server CRON_SECRET exactly)
+#
+# Never commit actual secret values to this file.
+#
+# NOTE: /api/cron/backup creates a verified IN-SUPABASE snapshot
+# (database_backups / database_backup_chunks) and runs the read-only integrity audit.
+# For independent off-site storage outside Supabase, ALSO schedule
+# scripts/offsite-backup.ts --require-encryption to an approved external store.
+
+name: Daily Verified Backup (SCRAP ROOT)
+
+on:
+  schedule:
+    - cron: '0 2 * * *' # Daily at 02:00 UTC
+  workflow_dispatch:
+
+jobs:
+  trigger-app-backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger verified Supabase backup endpoint
+        env:
+          PROD_APP_URL: ${{ secrets.PROD_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PROD_APP_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "::error::Missing PROD_APP_URL or CRON_SECRET repository secret."
+            exit 1
+          fi
+          case "$PROD_APP_URL" in
+            https://*) ;;
+            *)
+              echo "::error::PROD_APP_URL must start with https://"
+              exit 1
+              ;;
+          esac
+
+          TMP_BODY=$(mktemp)
+          HTTP_STATUS=$(curl --silent --show-error \
+            --max-time 120 \
+            -o "$TMP_BODY" \
+            -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            "${PROD_APP_URL%/}/api/cron/backup")
+
+          echo "Backup endpoint HTTP status: ${HTTP_STATUS}"
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "::error::Daily backup failed with HTTP ${HTTP_STATUS}"
+            cat "$TMP_BODY"
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (data.success !== true) {
+              console.error("Backup response reported success !== true");
+              process.exit(1);
+            }
+            const b = data.backup || {};
+            const a = data.integrityAudit || {};
+            const lines = [
+              "### Daily Backup Summary",
+              `- Status: **OK** (${data.deduplicated ? "deduplicated within 10m window" : "new snapshot"})`,
+              `- Backup ID: \`${b.id || "n/a"}\``,
+              `- Verified: \`${Boolean(b.verified)}\``,
+              `- Certificates: \`${b.certificateCount ?? "n/a"}\``,
+              `- SHA-256: \`${b.sha256Checksum || "n/a"}\``,
+              `- Integrity Audit Healthy: \`${a.healthy ?? "skipped"}\``,
+              `- Integrity Mismatches: \`${a.integrityMismatches ?? "n/a"}\``,
+            ];
+            console.log(lines.join("\n"));
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+            }
+            if (b.verified !== true) {
+              console.error("Backup snapshot is not marked verified.");
+              process.exit(1);
+            }
+            if (a && typeof a.integrityMismatches === "number" && a.integrityMismatches > 0) {
+              console.error("Integrity audit detected certificate hash mismatches.");
+              process.exit(1);
+            }
+          ' "$TMP_BODY"
+          rm -f "$TMP_BODY"

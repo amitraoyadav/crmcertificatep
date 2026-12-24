@@ -17,7 +17,23 @@ const SOFT_LIMIT_FAILURES = 5; // 5 consecutive failures before short cooldown
 const SOFT_COOLDOWN_MS = 60 * 1000; // 60 seconds (prevents stranding owner on typos)
 const HARD_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes (mitigates sustained brute-force attacks)
 
+const MAX_LOCAL_BUCKETS = 5000;
 const buckets = new Map<string, AttemptBucket>();
+
+function pruneLocalBuckets(now: number): void {
+  if (buckets.size < MAX_LOCAL_BUCKETS) return;
+  for (const [k, b] of buckets.entries()) {
+    pruneBucket(b, now);
+    if (isBucketEmpty(b)) {
+      buckets.delete(k);
+    }
+  }
+  while (buckets.size >= MAX_LOCAL_BUCKETS) {
+    const oldestKey = buckets.keys().next().value;
+    if (oldestKey === undefined) break;
+    buckets.delete(oldestKey);
+  }
+}
 
 export function hashRateLimitKey(key: string): string {
   return crypto.createHash('sha256').update(key).digest('hex').slice(0, 40);
@@ -174,6 +190,7 @@ export function recordAuthFailure(key: string): {
   const now = Date.now();
   let bucket = buckets.get(key);
   if (!bucket) {
+    pruneLocalBuckets(now);
     bucket = { failures: [], lockedUntil: 0, softLockCycles: 0, lastFailureAt: 0 };
     buckets.set(key, bucket);
   }
@@ -232,6 +249,7 @@ export async function checkRateLimitShared(
         };
       }
 
+      if (!buckets.has(key)) pruneLocalBuckets(now);
       buckets.set(key, bucket);
       if (res.changed) {
         await store
@@ -282,6 +300,7 @@ export async function recordAuthFailureShared(
         : { failures: [], lockedUntil: 0, softLockCycles: 0, lastFailureAt: 0 };
 
       const result = applyFailureToBucket(bucket, now);
+      if (!buckets.has(key)) pruneLocalBuckets(now);
       buckets.set(key, bucket);
 
       await store.saveAuthRateLimit({

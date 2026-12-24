@@ -211,7 +211,7 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
                               isSr ? 'text-[#059669]' : 'text-[#0B1F3A]'
                             }`}
                           >
-                            {isSr ? 'Scrap Route' : 'Parivahan'}
+                            {isSr ? 'Scrap Root' : 'Parivahan'}
                           </span>
                         </div>
                         <div className="font-mono text-xs text-slate-500 tabular-nums mt-0.5 break-all">
@@ -340,7 +340,7 @@ export const RecentCertificatesPanel: React.FC<RecentCertificatesPanelProps> = R
                               : 'bg-blue-50 text-[#0B1F3A] border-blue-200'
                           }`}
                         >
-                          {isSr ? 'Scrap Route' : 'Parivahan'}
+                          {isSr ? 'Scrap Root' : 'Parivahan'}
                         </span>
                       </div>
                       <div className="font-mono text-xs text-slate-500 tabular-nums">

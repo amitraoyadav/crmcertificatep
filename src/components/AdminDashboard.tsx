@@ -87,6 +87,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [certificates, setCertificates] = useState<CertificateRecord[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'CANCELLED' | 'SOFT_DELETED'>('ALL');
+  const [brandFilter, setBrandFilter] = useState<'ALL' | 'parivahan' | 'scrap_route'>('ALL');
+  const [dateFromFilter, setDateFromFilter] = useState('');
+  const [dateToFilter, setDateToFilter] = useState('');
   const [registryPage, setRegistryPage] = useState(1);
   const REGISTRY_PAGE_SIZE = 25;
   const [loadingRegistry, setLoadingRegistry] = useState(true);
@@ -116,6 +119,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Audit Logs
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [auditCategoryFilter, setAuditCategoryFilter] = useState<
+    'ALL' | 'CERTIFICATES' | 'AUTH' | 'BACKUPS'
+  >('ALL');
 
   // Backups & Staging Verification
   const [backups, setBackups] = useState<BackupSnapshot[]>([]);
@@ -164,25 +170,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Feedback
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const registryReqSeqRef = useRef(0);
+  const inFlightRegistryRef = useRef(false);
+  const lastRegistrySyncAtRef = useRef(0);
+  const fetchedConfigHealthRef = useRef(false);
 
   const loadRegistryAndStats = useCallback(
     async (opts?: { silent?: boolean }) => {
+      if (opts?.silent) {
+        if (inFlightRegistryRef.current) return;
+        if (Date.now() - lastRegistrySyncAtRef.current < 15_000) return;
+      }
+      inFlightRegistryRef.current = true;
       const reqId = ++registryReqSeqRef.current;
       if (!opts?.silent) {
         setLoadingRegistry(true);
       }
       setSyncStatus('syncing');
       try {
-        const [statsRes, certsRes] = await Promise.all([
-          api.getAdminStats(),
-          api.getAdminCertificates({ search: searchQuery, status: statusFilter }),
-        ]);
+        const certsRes = await api.getAdminCertificates({ includeStats: true });
+        const statsRes = certsRes.stats ?? (await api.getAdminStats());
         if (reqId !== registryReqSeqRef.current) return;
         setStats(statsRes);
         setCertificates(certsRes.certificates);
         setHasLoadedRegistry(true);
         setSyncStatus('synced');
-        setLastSyncedAt(new Date().toISOString());
+        const syncedIso = new Date().toISOString();
+        setLastSyncedAt(syncedIso);
+        lastRegistrySyncAtRef.current = Date.now();
         setSyncError(null);
       } catch (err) {
         if (reqId !== registryReqSeqRef.current) return;
@@ -191,12 +205,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const detail = err instanceof ApiError ? ` (${err.message})` : '';
         setSyncError(`SYNC ERROR — EXISTING DATABASE RECORDS HAVE BEEN PRESERVED.${detail}`);
       } finally {
-        if (reqId === registryReqSeqRef.current && !opts?.silent) {
-          setLoadingRegistry(false);
+        if (reqId === registryReqSeqRef.current) {
+          inFlightRegistryRef.current = false;
+          if (!opts?.silent) {
+            setLoadingRegistry(false);
+          }
         }
       }
     },
-    [searchQuery, statusFilter]
+    []
   );
 
   const handleDownloadAuthoritativePdf = useCallback(
@@ -333,7 +350,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     if (activeTab === 'integrity') void loadIntegrityMonitor();
     if (activeTab === 'audit') void loadAuditLogs();
-    if (activeTab === 'backups') void loadBackups();
+    if (activeTab === 'backups') {
+      void loadBackups();
+      void loadAuditLogs();
+      if (!fetchedConfigHealthRef.current) {
+        fetchedConfigHealthRef.current = true;
+        void api
+          .getAdminConfigHealth()
+          .then((res) => setConfigHealth(res))
+          .catch(() => {
+            fetchedConfigHealthRef.current = false;
+          });
+      }
+    }
     if (activeTab === 'settings') void loadSettingsAndHealth();
   }, [activeTab, loadIntegrityMonitor, loadAuditLogs, loadBackups, loadSettingsAndHealth]);
 
@@ -544,20 +573,114 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const activeNavItem = navItems.find((item) => item.id === activeTab) ?? navItems[0];
 
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() ||
+      statusFilter !== 'ALL' ||
+      brandFilter !== 'ALL' ||
+      dateFromFilter ||
+      dateToFilter
+  );
+
+  const filteredCertificates = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return certificates.filter((c) => {
+      if (statusFilter !== 'ALL' && c.status !== statusFilter) return false;
+      if (brandFilter !== 'ALL' && getCertificateBrand(c) !== brandFilter) return false;
+      if (dateFromFilter && c.issueDate < dateFromFilter) return false;
+      if (dateToFilter && c.issueDate > dateToFilter) return false;
+      if (!q) return true;
+      return (
+        c.certificateNumber.toLowerCase().includes(q) ||
+        c.scrappingRegNumber.toLowerCase().includes(q) ||
+        c.ownerName.toLowerCase().includes(q) ||
+        c.vehicleRegNumber.toLowerCase().includes(q) ||
+        c.chassisNumber.toLowerCase().includes(q) ||
+        c.engineNumber.toLowerCase().includes(q) ||
+        c.make.toLowerCase().includes(q) ||
+        c.model.toLowerCase().includes(q) ||
+        (c.city ? c.city.toLowerCase().includes(q) : false)
+      );
+    });
+  }, [certificates, searchQuery, statusFilter, brandFilter, dateFromFilter, dateToFilter]);
+
   const { paginatedCertificates, totalRegistryPages, safeRegistryPage, registryStartIdx, registryEndIdx } =
     useMemo(() => {
-      const totalPages = Math.max(1, Math.ceil(certificates.length / REGISTRY_PAGE_SIZE));
+      const totalPages = Math.max(1, Math.ceil(filteredCertificates.length / REGISTRY_PAGE_SIZE));
       const safePage = Math.min(registryPage, totalPages);
       const start = (safePage - 1) * REGISTRY_PAGE_SIZE;
-      const end = Math.min(safePage * REGISTRY_PAGE_SIZE, certificates.length);
+      const end = Math.min(safePage * REGISTRY_PAGE_SIZE, filteredCertificates.length);
       return {
-        paginatedCertificates: certificates.slice(start, end),
+        paginatedCertificates: filteredCertificates.slice(start, end),
         totalRegistryPages: totalPages,
         safeRegistryPage: safePage,
-        registryStartIdx: certificates.length === 0 ? 0 : start + 1,
+        registryStartIdx: filteredCertificates.length === 0 ? 0 : start + 1,
         registryEndIdx: end,
       };
-    }, [certificates, registryPage]);
+    }, [filteredCertificates, registryPage]);
+
+  const resetRegistryFilters = useCallback(() => {
+    setSearchQuery('');
+    setStatusFilter('ALL');
+    setBrandFilter('ALL');
+    setDateFromFilter('');
+    setDateToFilter('');
+    setRegistryPage(1);
+  }, []);
+
+  const filteredAuditLogs = useMemo(() => {
+    if (auditCategoryFilter === 'ALL') return auditLogs;
+    return auditLogs.filter((log) => {
+      const a = log.action.toUpperCase();
+      if (auditCategoryFilter === 'CERTIFICATES') {
+        return a.startsWith('CERTIFICATE_') || a.includes('DUPLICATE_') || a === 'REGISTRY_EXPORTED';
+      }
+      if (auditCategoryFilter === 'AUTH') {
+        return (
+          a.includes('LOGIN') ||
+          a.includes('LOGOUT') ||
+          a.includes('ADMIN_UNLOCK') ||
+          a.includes('PASSWORD') ||
+          a.includes('SESSION') ||
+          a.includes('LOCKOUT') ||
+          a.includes('SCRAP_ROUTE')
+        );
+      }
+      return a.startsWith('BACKUP_') || a.includes('INTEGRITY');
+    });
+  }, [auditLogs, auditCategoryFilter]);
+
+  const backupOverview = useMemo(() => {
+    const verifiedBackups = backups
+      .filter((b) => b.verified)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const lastSuccessful = verifiedBackups[0] ?? null;
+    const lastSuccessMs = lastSuccessful ? new Date(lastSuccessful.createdAt).getTime() : 0;
+    const failureLogs = auditLogs
+      .filter((l) => l.action === 'BACKUP_FAILED')
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    const latestFailure = failureLogs[0] ?? null;
+    const unresolvedFailures = failureLogs.filter(
+      (l) => !lastSuccessful || new Date(l.timestamp).getTime() > lastSuccessMs
+    );
+    const isStale = lastSuccessful ? Date.now() - lastSuccessMs > 48 * 60 * 60 * 1000 : false;
+    const statusLabel =
+      unresolvedFailures.length > 0
+        ? 'ALERT — FAILURE'
+        : !lastSuccessful
+          ? 'NO BACKUPS'
+          : isStale
+            ? 'STALE (> 48h)'
+            : 'HEALTHY';
+    return {
+      verifiedCount: verifiedBackups.length,
+      lastSuccessful,
+      latestFailure,
+      unresolvedFailureCount: unresolvedFailures.length,
+      totalFailureCount: failureLogs.length,
+      isStale,
+      statusLabel,
+    };
+  }, [backups, auditLogs]);
 
   return (
     <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 min-w-0">
@@ -749,43 +872,108 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {/* Search & Filter Toolbar */}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden w-full min-w-0">
-            <div className="p-3.5 sm:p-5 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 min-w-0">
-              <div className="relative flex-1 w-full md:max-w-md min-w-0">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    setRegistryPage(1);
-                  }}
-                  placeholder="Search cert no., reg no., owner, vehicle..."
-                  className="w-full pl-10 pr-3.5 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#059669]"
-                />
-              </div>
-
-              <div className="grid grid-cols-4 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-full md:w-auto">
-                {(['ALL', 'ACTIVE', 'CANCELLED', 'SOFT_DELETED'] as const).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => {
-                      setStatusFilter(st);
+            <div className="p-3.5 sm:p-5 border-b border-slate-200 space-y-3 min-w-0">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 min-w-0">
+                <div className="relative flex-1 w-full md:max-w-md min-w-0">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
                       setRegistryPage(1);
                     }}
-                    className={`px-2 sm:px-3 py-1.5 rounded-md text-[11px] sm:text-xs font-semibold transition-colors text-center truncate cursor-pointer ${
-                      statusFilter === st
-                        ? 'bg-white text-[#0B1F3A] shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
+                    placeholder="Search cert no., RC no., owner, chassis, vehicle..."
+                    aria-label="Search certificate registry"
+                    className="w-full pl-10 pr-9 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#059669]"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setRegistryPage(1);
+                      }}
+                      aria-label="Clear search"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-4 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-full md:w-auto">
+                  {(['ALL', 'ACTIVE', 'CANCELLED', 'SOFT_DELETED'] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => {
+                        setStatusFilter(st);
+                        setRegistryPage(1);
+                      }}
+                      className={`px-2 sm:px-3 py-1.5 rounded-md text-[11px] sm:text-xs font-semibold transition-colors text-center truncate cursor-pointer ${
+                        statusFilter === st
+                          ? 'bg-white text-[#0B1F3A] shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {st === 'ALL'
+                        ? 'All'
+                        : st === 'SOFT_DELETED'
+                          ? 'Archived'
+                          : st.charAt(0) + st.slice(1).toLowerCase()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                <select
+                  value={brandFilter}
+                  onChange={(e) => {
+                    setBrandFilter(e.target.value as 'ALL' | 'parivahan' | 'scrap_route');
+                    setRegistryPage(1);
+                  }}
+                  aria-label="Filter by certificate brand"
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-medium focus:outline-none focus:ring-2 focus:ring-[#059669]"
+                >
+                  <option value="ALL">All Brands</option>
+                  <option value="parivahan">Parivahan Scrappers</option>
+                  <option value="scrap_route">SCRAP ROOT</option>
+                </select>
+                <label className="inline-flex items-center gap-1.5 text-slate-600">
+                  <span className="font-medium">From</span>
+                  <input
+                    type="date"
+                    value={dateFromFilter}
+                    onChange={(e) => {
+                      setDateFromFilter(e.target.value);
+                      setRegistryPage(1);
+                    }}
+                    className="px-2 py-1.5 rounded-lg border border-slate-300 bg-white font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#059669]"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-slate-600">
+                  <span className="font-medium">To</span>
+                  <input
+                    type="date"
+                    value={dateToFilter}
+                    onChange={(e) => {
+                      setDateToFilter(e.target.value);
+                      setRegistryPage(1);
+                    }}
+                    className="px-2 py-1.5 rounded-lg border border-slate-300 bg-white font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#059669]"
+                  />
+                </label>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={resetRegistryFilters}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
                   >
-                    {st === 'ALL'
-                      ? 'All'
-                      : st === 'SOFT_DELETED'
-                        ? 'Archived'
-                        : st.charAt(0) + st.slice(1).toLowerCase()}
+                    Reset Filters
                   </button>
-                ))}
+                )}
               </div>
             </div>
 
@@ -793,7 +981,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="p-10 text-center text-sm text-slate-500">
                 Synchronizing full certificate registry from Supabase PostgreSQL...
               </div>
-            ) : certificates.length === 0 && syncError ? (
+            ) : filteredCertificates.length === 0 && syncError ? (
               <div className="p-12 text-center">
                 <p className="font-semibold text-sm text-red-800">
                   SYNC ERROR — EXISTING DATABASE RECORDS HAVE BEEN PRESERVED.
@@ -804,18 +992,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   reconnect.
                 </p>
               </div>
-            ) : certificates.length === 0 && hasLoadedRegistry ? (
-              <div className="p-12 text-center">
+            ) : filteredCertificates.length === 0 && hasLoadedRegistry ? (
+              <div className="p-12 text-center space-y-2">
                 <p className="font-semibold text-sm text-slate-900">
-                  {searchQuery || statusFilter !== 'ALL'
-                    ? 'No certificates match the current search or filter.'
+                  {hasActiveFilters
+                    ? 'No certificates match the current search or filters.'
                     : 'No Certificates Found in This Registry Yet'}
                 </p>
-                <p className="text-xs text-slate-500 mt-1">
-                  {searchQuery || statusFilter !== 'ALL'
-                    ? 'Try clearing the search query or switching status filter.'
+                <p className="text-xs text-slate-500">
+                  {hasActiveFilters
+                    ? 'Try clearing the search query or resetting the date/brand/status filters.'
                     : 'Issue a new certificate to begin recording permanently in Supabase PostgreSQL.'}
                 </p>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={resetRegistryFilters}
+                    className="mt-2 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                  >
+                    Reset All Filters
+                  </button>
+                )}
               </div>
             ) : (
               <div>
@@ -838,7 +1035,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     : 'bg-blue-50 text-[#0B1F3A] border-blue-200'
                                 }`}
                               >
-                                {isSr ? 'Scrap Route' : 'Parivahan'}
+                                {isSr ? 'Scrap Root' : 'Parivahan'}
                               </span>
                             </div>
                             <div className="font-mono text-xs text-slate-500 tabular-nums mt-0.5 break-all">
@@ -1010,7 +1207,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   : 'bg-blue-50 text-[#0B1F3A] border-blue-200'
                               }`}
                             >
-                              {isSr ? 'Scrap Route' : 'Parivahan'}
+                              {isSr ? 'Scrap Root' : 'Parivahan'}
                             </span>
                           </div>
                           <div className="font-mono text-xs text-slate-500 tabular-nums">
@@ -1152,7 +1349,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {/* Pagination Footer */}
                 <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
                   <span className="font-mono tabular-nums">
-                    Showing {registryStartIdx}–{registryEndIdx} of {certificates.length} certificate(s)
+                    Showing {registryStartIdx}–{registryEndIdx} of {filteredCertificates.length} certificate(s)
+                    {hasActiveFilters && ` (filtered from ${certificates.length})`}
                   </span>
                   {totalRegistryPages > 1 && (
                     <div className="flex items-center gap-2">
@@ -1351,7 +1549,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                 </div>
                 <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                  <p className="text-[11px] text-slate-500">Scrap Route PIN</p>
+                  <p className="text-[11px] text-slate-500">Scrap Root PIN</p>
                   <p
                     className={`font-mono font-bold mt-1 ${
                       configHealth.scrapRoutePin.status === 'configured'
@@ -1434,7 +1632,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <p className="text-xs text-slate-500">Total Scrap Route Certificates</p>
+                  <p className="text-xs text-slate-500">Total Scrap Root Certificates</p>
                   <p className="font-mono text-2xl font-bold text-[#065F46] mt-1 tabular-nums">
                     {integrityReport.counts.scrapRouteCertificates}
                   </p>
@@ -1674,24 +1872,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* ==================================================================== */}
       {activeTab === 'audit' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden min-w-0">
-          <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <h2 className="font-display font-bold text-base text-[#0B1F3A]">
                 Immutable Security & Certificate Audit Logs
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 Records every authentication event, certificate issuance, edit, cancellation,
-                deletion, backup, and credential rotation.
+                archive, restoration, backup, and credential rotation.
               </p>
             </div>
-            <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
-              {auditLogs.length} event(s)
-            </span>
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <select
+                aria-label="Filter audit events by category"
+                value={auditCategoryFilter}
+                onChange={(e) =>
+                  setAuditCategoryFilter(
+                    e.target.value as 'ALL' | 'CERTIFICATES' | 'AUTH' | 'BACKUPS'
+                  )
+                }
+                className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700 font-medium"
+              >
+                <option value="ALL">All Events</option>
+                <option value="CERTIFICATES">Certificates</option>
+                <option value="AUTH">Auth & Security</option>
+                <option value="BACKUPS">Backups & Integrity</option>
+              </select>
+              <span className="text-xs font-mono text-slate-500 tabular-nums">
+                {filteredAuditLogs.length} / {auditLogs.length} event(s)
+              </span>
+            </div>
           </div>
 
           {/* Mobile Audit Log Cards (< md) */}
           <div className="md:hidden divide-y divide-slate-200 text-xs">
-            {auditLogs.map((log) => (
+            {filteredAuditLogs.map((log) => (
               <div key={log.id} className="p-4 space-y-1.5 min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="font-mono font-bold text-[#0B1F3A] wrap-safe">
@@ -1709,14 +1924,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   )}
                 </div>
                 {log.reason && <p className="text-slate-600 wrap-safe">{log.reason}</p>}
+                {log.fieldDiffs && log.fieldDiffs.length > 0 && (
+                  <p className="text-[11px] font-mono text-slate-500 wrap-safe">
+                    Changed: {log.fieldDiffs.map((d) => d.field).join(', ')}
+                  </p>
+                )}
                 {log.ipAddress && (
                   <div className="font-mono text-[11px] text-slate-400">IP: {log.ipAddress}</div>
                 )}
               </div>
             ))}
-            {auditLogs.length === 0 && (
+            {filteredAuditLogs.length === 0 && (
               <div className="py-8 px-4 text-center text-slate-500">
-                No audit logs recorded yet.
+                {auditLogs.length === 0
+                  ? 'No audit logs recorded yet.'
+                  : 'No audit events match the selected filter.'}
               </div>
             )}
           </div>
@@ -1735,7 +1957,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {auditLogs.map((log) => (
+                {filteredAuditLogs.map((log) => (
                   <tr key={log.id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-5 font-mono text-slate-600 whitespace-nowrap tabular-nums">
                       {new Date(log.timestamp).toLocaleString()}
@@ -1750,18 +1972,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <td className="py-3 px-4 font-mono text-slate-700">
                       {log.certificateNumber || '-'}
                     </td>
-                    <td className="py-3 px-4 text-slate-600 max-w-xs truncate">
-                      {log.reason || '-'}
+                    <td className="py-3 px-4 text-slate-600 max-w-xs">
+                      <div className="truncate">{log.reason || '-'}</div>
+                      {log.fieldDiffs && log.fieldDiffs.length > 0 && (
+                        <div className="font-mono text-[11px] text-slate-500 truncate mt-0.5">
+                          Changed: {log.fieldDiffs.map((d) => d.field).join(', ')}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-5 font-mono text-slate-500 text-right">
                       {log.ipAddress || '-'}
                     </td>
                   </tr>
                 ))}
-                {auditLogs.length === 0 && (
+                {filteredAuditLogs.length === 0 && (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-slate-500">
-                      No audit logs recorded yet.
+                      {auditLogs.length === 0
+                        ? 'No audit logs recorded yet.'
+                        : 'No audit events match the selected filter.'}
                     </td>
                   </tr>
                 )}
@@ -1798,6 +2027,94 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {backupBusy ? 'Creating Snapshot...' : 'Create Manual Verified Backup'}
             </button>
           </div>
+
+          {/* Backup Status & Failure Alert Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 min-w-0">
+              <div className="text-slate-500 font-medium">Backup Status</div>
+              <div
+                className={`font-mono font-bold mt-1 ${
+                  backupOverview.unresolvedFailureCount > 0
+                    ? 'text-red-700'
+                    : !backupOverview.lastSuccessful || backupOverview.isStale
+                      ? 'text-amber-700'
+                      : 'text-[#059669]'
+                }`}
+              >
+                {backupOverview.statusLabel}
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 min-w-0">
+              <div className="text-slate-500 font-medium">Last Successful Backup</div>
+              <div className="font-mono font-semibold text-[#0B1F3A] mt-1 tabular-nums truncate">
+                {backupOverview.lastSuccessful
+                  ? new Date(backupOverview.lastSuccessful.createdAt).toLocaleString()
+                  : 'None recorded'}
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 min-w-0">
+              <div className="text-slate-500 font-medium">Verified Snapshots</div>
+              <div className="font-mono font-bold text-[#0B1F3A] mt-1 tabular-nums">
+                {backupOverview.verifiedCount}
+                {backupOverview.totalFailureCount > 0 && (
+                  <span className="text-red-600 font-normal ml-1.5">
+                    ({backupOverview.totalFailureCount} past fail)
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 min-w-0">
+              <div className="text-slate-500 font-medium">Scheduled Auto-Backup</div>
+              <div
+                className={`font-mono font-bold mt-1 ${
+                  configHealth?.cronBackupSecretConfigured ? 'text-[#059669]' : 'text-amber-700'
+                }`}
+              >
+                {configHealth
+                  ? configHealth.cronBackupSecretConfigured
+                    ? 'CRON CONFIGURED'
+                    : 'CRON_SECRET NOT SET'
+                  : 'CHECKING...'}
+              </div>
+            </div>
+          </div>
+
+          {backupOverview.unresolvedFailureCount > 0 && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-300 bg-red-50 p-4 text-xs text-red-900 flex items-start gap-2.5"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-bold">
+                  Backup Failure Alert ({backupOverview.unresolvedFailureCount} unresolved failure
+                  {backupOverview.unresolvedFailureCount > 1 ? 's' : ''})
+                </p>
+                {backupOverview.latestFailure && (
+                  <p className="wrap-safe">
+                    {new Date(backupOverview.latestFailure.timestamp).toLocaleString()} —{' '}
+                    {backupOverview.latestFailure.reason || 'Backup execution failed.'} Previous
+                    verified backups remain preserved.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {backupOverview.unresolvedFailureCount === 0 &&
+            (!backupOverview.lastSuccessful || backupOverview.isStale) && (
+              <div
+                role="alert"
+                className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900 flex items-start gap-2.5"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                <div className="min-w-0">
+                  {!backupOverview.lastSuccessful
+                    ? 'No verified backups found yet. Create a manual verified backup now and configure CRON_SECRET for automated daily snapshots.'
+                    : 'Last verified backup is older than 48 hours. Run a manual backup or inspect your scheduled /api/cron/backup trigger.'}
+                </div>
+              </div>
+            )}
 
           {/* Restore Dry-Run Analysis Card */}
           {dryRunResult && (
@@ -2581,7 +2898,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
 
                   <div className="flex items-start justify-between py-2 border-b border-slate-100 gap-4">
-                    <dt className="text-slate-600">Scrap Route PIN Config</dt>
+                    <dt className="text-slate-600">Scrap Root PIN Config</dt>
                     <dd className="text-right">
                       <span
                         className={`font-mono font-semibold ${
@@ -2715,7 +3032,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <div className="mt-4 pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <p className="text-[11px] text-slate-500 leading-relaxed">
-                  Clears temporary Maker, Admin, and Scrap Route PIN cooldown lockouts across all
+                  Clears temporary Maker, Admin, and Scrap Root PIN cooldown lockouts across all
                   servers without changing passwords or touching certificates.
                 </p>
                 <button

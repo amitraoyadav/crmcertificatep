@@ -2576,8 +2576,8 @@ async function runTwoBrandScrapRouteAndRememberMeTests(): Promise<void> {
     const psPlainText = extractPdfTjText(psStream);
     assert.ok(psPlainText.includes('PARIVAHAN SCRAPPERS'), 'Parivahan PDF must show PARIVAHAN SCRAPPERS');
     assert.ok(
-      psPlainText.includes('A UNIT OF SCRAP ROUTE (VERIFIED)'),
-      'Parivahan PDF intro must show A UNIT OF SCRAP ROUTE (VERIFIED)'
+      psPlainText.includes('A UNIT OF SCRAP ROOT (VERIFIED)'),
+      'Parivahan PDF intro must show A UNIT OF SCRAP ROOT (VERIFIED)'
     );
     assert.ok(
       psPlainText.includes('https://parivahanscrappers.netlify.app/'),
@@ -2585,7 +2585,7 @@ async function runTwoBrandScrapRouteAndRememberMeTests(): Promise<void> {
     );
     assert.ok(
       psPlainText.includes(
-        'This is to certify that the motor vehicle mentioned below has been received by PARIVAHAN SCRAPPERS (A UNIT OF SCRAP ROUTE (VERIFIED)) for dismantling and environmentally sound recycling'
+        'This is to certify that the motor vehicle mentioned below has been received by PARIVAHAN SCRAPPERS (A UNIT OF SCRAP ROOT (VERIFIED)) for dismantling and environmentally sound recycling'
       ),
       'Parivahan PDF must match approved default intro wording'
     );
@@ -2599,9 +2599,9 @@ async function runTwoBrandScrapRouteAndRememberMeTests(): Promise<void> {
       'Parivahan PDF QR panel must show approved verification labels'
     );
     assert.equal(
-      psStream.includes('A Unit of Scrap Route (Verified)'),
+      psStream.includes('A Unit of Scrap Root (Verified)'),
       false,
-      'Parivahan PDF must NOT include Scrap Route title-case verified subtitle'
+      'Parivahan PDF must NOT include Scrap Root title-case verified subtitle'
     );
     assert.equal(
       psStream.includes('DIGITALLY SIGNED & ONLINE VERIFIABLE'),
@@ -2753,18 +2753,18 @@ async function runTwoBrandScrapRouteAndRememberMeTests(): Promise<void> {
     assert.equal(Math.round(srPdf.doc.internal.pageSize.getHeight()), 297);
     const srStream = extractPdfPageText(srPdf.doc as unknown as { internal: { pages: string[][] } });
     const srPlainText = extractPdfTjText(srStream);
-    assert.ok(srPlainText.includes('PARIVAHAN SCRAPPERS'), 'Scrap Route PDF must include PARIVAHAN SCRAPPERS');
-    const verifiedUnitMatches = srPlainText.match(/A UNIT OF SCRAP ROUTE \(VERIFIED\)/g) || [];
+    assert.ok(srPlainText.includes('PARIVAHAN SCRAPPERS'), 'Scrap Root PDF must include PARIVAHAN SCRAPPERS');
+    const verifiedUnitMatches = srPlainText.match(/A UNIT OF SCRAP ROOT \(VERIFIED\)/g) || [];
     assert.equal(
       verifiedUnitMatches.length,
       3,
-      'Scrap Route PDF must display "A UNIT OF SCRAP ROUTE (VERIFIED)" in exactly 3 places (Top Header, Intro Paragraph, Bottom Signature)'
+      'Scrap Root PDF must display "A UNIT OF SCRAP ROOT (VERIFIED)" in exactly 3 places (Top Header, Intro Paragraph, Bottom Signature)'
     );
     assert.ok(
       srPlainText.includes(
-        'This certificate is issued by PARIVAHAN SCRAPPERS, A UNIT OF SCRAP ROUTE (VERIFIED), confirming the receipt of the mentioned vehicle for responsible dismantling and environmentally sound recycling.'
+        'This certificate is issued by PARIVAHAN SCRAPPERS, A UNIT OF SCRAP ROOT (VERIFIED), confirming the receipt of the mentioned vehicle for responsible dismantling and environmentally sound recycling.'
       ),
-      'Scrap Route PDF must display the exact updated issuer description'
+      'Scrap Root PDF must display the exact updated issuer description'
     );
     assert.ok(
       srPlainText.includes('Digitally Signed & Online Verifiable Certificate'),
@@ -2863,7 +2863,7 @@ async function runTwoBrandScrapRouteAndRememberMeTests(): Promise<void> {
     assert.equal(verifySrJson.integrityMatch, true);
     assert.equal(verifySrJson.tokenMatch, true);
     assert.equal(verifySrJson.brand, 'scrap_route');
-    assert.equal(verifySrJson.brandDisplayName, 'SCRAP ROUTE');
+    assert.equal(verifySrJson.brandDisplayName, 'SCRAP ROOT');
 
     // Confirm Scrap Route PDF renders verification status ONLY when confirmed by /api/verify
     const srConfirmedPdf = await buildCertificatePdfDoc(srCert as never, {

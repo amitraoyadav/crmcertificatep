@@ -26,6 +26,7 @@ import {
   verifyCertificateCanonicalHash,
   generateRecordId,
   getSessionSecretStatus,
+  isStrictSessionSecretRequired,
   hashPassword,
   isValidCertificateNumberFormat,
   isValidScrappingRegFormat,
@@ -63,6 +64,7 @@ import {
   type StoredCredentials,
   type StoredSession,
 } from './store.ts';
+import { createNumberReservationLedger } from './numberGenerator.ts';
 
 const SESSION_COOKIE_NAME = 'ps_session';
 const SCRAP_ROUTE_COOKIE_NAME = 'ps_sr_auth';
@@ -710,24 +712,34 @@ function csrfGuard(req: Request, res: Response, next: NextFunction): void {
     return;
   }
 
-  const xrw = req.headers['x-requested-with'];
-  if (typeof xrw === 'string' && xrw.toLowerCase() === 'xmlhttprequest') {
-    next();
-    return;
-  }
+  const rawOrigin = req.headers.origin;
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const rawHost =
+    (typeof forwardedHost === 'string' && forwardedHost.split(',')[0].trim()) || req.headers.host;
 
-  const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
-  if (origin && host) {
+  // Whenever Origin is present, enforce exact host match even if X-Requested-With is set.
+  if (rawOrigin) {
+    if (!rawHost) {
+      res.status(403).json({ error: 'Cross-site request validation failed.' });
+      return;
+    }
     try {
-      const originHost = new URL(origin).host;
-      if (originHost === host) {
+      const originHost = new URL(rawOrigin).host;
+      if (originHost === rawHost) {
         next();
         return;
       }
     } catch {
-      // fall through to rejection
+      // malformed Origin header — fall through to rejection
     }
+    res.status(403).json({ error: 'Cross-site request validation failed.' });
+    return;
+  }
+
+  const xrw = req.headers['x-requested-with'];
+  if (typeof xrw === 'string' && xrw.toLowerCase() === 'xmlhttprequest') {
+    next();
+    return;
   }
 
   res.status(403).json({ error: 'Cross-site request validation failed.' });
@@ -871,7 +883,7 @@ function validateCertificatePayload(
       ok: false,
       error:
         brand === 'scrap_route'
-          ? 'Invalid Scrap Route certificate number format. Expected SR/YY/R[7 digits].'
+          ? 'Invalid Scrap Root certificate number format. Expected SR/YY/R[7 digits].'
           : 'Invalid certificate number format. Expected PS/YY/R[7 digits].',
     };
   }
@@ -880,7 +892,7 @@ function validateCertificatePayload(
       ok: false,
       error:
         brand === 'scrap_route'
-          ? 'Invalid Scrap Route scrapping registration number format. Expected SR-REG-[6 digits].'
+          ? 'Invalid Scrap Root scrapping registration number format. Expected SR-REG-[6 digits].'
           : 'Invalid scrapping registration number format. Expected REG-C[6 digits].',
     };
   }
@@ -913,32 +925,6 @@ function validateCertificatePayload(
   };
 }
 
-function resolveIssueYearShort(issueDate?: string): string {
-  let yearNum = new Date().getFullYear();
-  if (issueDate && /^\d{4}-\d{2}-\d{2}/.test(issueDate)) {
-    const parsedYear = Number(issueDate.slice(0, 4));
-    if (parsedYear >= 2020 && parsedYear <= 2099) {
-      yearNum = parsedYear;
-    }
-  }
-  return String(yearNum).slice(-2);
-}
-
-async function generateAvailableCandidateNumbers(
-  issueDate?: string,
-  brand: CertificateBrand = 'parivahan'
-): Promise<{
-  brand: CertificateBrand;
-  certificateNumber: string;
-  scrappingRegNumber: string;
-  issueYearShort: string;
-}> {
-  const store = getStore();
-  const yy = resolveIssueYearShort(issueDate);
-  // Read-only preview of the next sequential PostgreSQL sequence numbers
-  return store.peekNextCandidateNumbers(yy, brand);
-}
-
 async function verifyProtectedPassword(password: string, mode: 'edit' | 'delete'): Promise<boolean> {
   const store = getStore();
   const credRes = await resolveAuthoritativeCredentials(store);
@@ -957,11 +943,18 @@ export function createApiApp(): express.Express {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Security headers (iframe-compatible for AI Studio preview, strict everywhere else)
+  // Correlation ID & Security headers (iframe-compatible for AI Studio preview, strict everywhere else)
   app.use((req, res, next) => {
+    const incomingId = req.headers['x-request-id'];
+    const requestId =
+      typeof incomingId === 'string' && /^[A-Za-z0-9._-]{8,64}$/.test(incomingId.trim())
+        ? incomingId.trim()
+        : `req_${generateRecordId('id')}`;
+    (req as Request & { requestId?: string }).requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
     const forwardedProto = req.headers['x-forwarded-proto'];
     if (req.secure || (typeof forwardedProto === 'string' && forwardedProto.split(',')[0].trim() === 'https')) {
       res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
@@ -999,6 +992,7 @@ export function createApiApp(): express.Express {
   });
 
   const router = express.Router();
+  const numberReservationLedger = createNumberReservationLedger();
 
   // Express 4 does not catch rejected promises from async handlers automatically.
   // Wrap router registration methods so every async handler/middleware forwards errors to next(err).
@@ -1052,6 +1046,8 @@ export function createApiApp(): express.Express {
       missingDatabaseEnvVars: store.missingEnvVars ?? [],
       envCredentialsConfigured: hasEnvCredentialsConfigured(),
       sessionSecretConfigured: getSessionSecretStatus().status === 'configured',
+      sessionSecretStrongHex64: getSessionSecretStatus().strongHex64,
+      strictSessionSecretRequired: isStrictSessionSecretRequired(),
       scrapRoutePinConfigured: getConfiguredScrapRoutePin().configured,
       driveConfigured: isDriveConfigured(),
     });
@@ -1311,15 +1307,24 @@ export function createApiApp(): express.Express {
       token = issued.token;
       session = issued.session;
     } catch (err) {
+      const errCode = (err as { code?: string })?.code;
+      const isSecretConfigError = errCode === 'SESSION_SECRET_INVALID_OR_MISSING';
       logAuthDiagnostic({
         role: 'maker',
         code: 'SESSION_CREATION_FAILURE',
         source: 'supabase',
         ip,
-        detail: err instanceof Error ? err.message : 'Unable to create session token',
+        detail: isSecretConfigError
+          ? 'session_secret_invalid_or_missing'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to create session token',
       });
-      res.status(500).json({
-        error: 'Unable to establish an authenticated session. Please try again.',
+      res.status(isSecretConfigError ? 503 : 500).json({
+        error: isSecretConfigError
+          ? 'Authentication service requires a valid 64-character hexadecimal ADMIN_SESSION_SECRET.'
+          : 'Unable to establish an authenticated session. Please try again.',
+        ...(isSecretConfigError ? { code: 'SESSION_SECRET_INVALID_OR_MISSING' } : {}),
       });
       return;
     }
@@ -1473,15 +1478,24 @@ export function createApiApp(): express.Express {
       token = issued.token;
       session = issued.session;
     } catch (err) {
+      const errCode = (err as { code?: string })?.code;
+      const isSecretConfigError = errCode === 'SESSION_SECRET_INVALID_OR_MISSING';
       logAuthDiagnostic({
         role: 'main_admin',
         code: 'SESSION_CREATION_FAILURE',
         source: 'supabase',
         ip,
-        detail: err instanceof Error ? err.message : 'Unable to create admin session token',
+        detail: isSecretConfigError
+          ? 'session_secret_invalid_or_missing'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to create admin session token',
       });
-      res.status(500).json({
-        error: 'Unable to establish an authenticated session. Please try again.',
+      res.status(isSecretConfigError ? 503 : 500).json({
+        error: isSecretConfigError
+          ? 'Authentication service requires a valid 64-character hexadecimal ADMIN_SESSION_SECRET.'
+          : 'Unable to establish an authenticated session. Please try again.',
+        ...(isSecretConfigError ? { code: 'SESSION_SECRET_INVALID_OR_MISSING' } : {}),
       });
       return;
     }
@@ -1540,7 +1554,7 @@ export function createApiApp(): express.Express {
     res.json({ success: true });
   });
 
-  // Server-side Scrap Route Private PIN Verification (Constant-Time Comparison + Rate Limited)
+  // Server-side Scrap Root Private PIN Verification (Constant-Time Comparison + Rate Limited)
   router.post('/auth/scrap-route/verify-pin', requireAuth, async (req: AuthedRequest, res) => {
     const store = getStore();
     const session = req.session!;
@@ -1550,7 +1564,7 @@ export function createApiApp(): express.Express {
     const limit = await checkRateLimitShared(store, rateKey);
     if (!limit.allowed) {
       res.status(429).json({
-        error: `Too many failed Scrap Route PIN attempts. Please wait ${formatCooldownText(limit.retryAfterSeconds)} before trying again.`,
+        error: `Too many failed Scrap Root PIN attempts. Please wait ${formatCooldownText(limit.retryAfterSeconds)} before trying again.`,
         code: 'SCRAP_ROUTE_PIN_RATE_LIMITED',
         retryAfterSeconds: limit.retryAfterSeconds,
       });
@@ -1593,7 +1607,7 @@ export function createApiApp(): express.Express {
     const pin = normalizeScrapRoutePinInput(body.pin);
     if (!pin) {
       res.status(400).json({
-        error: 'Please enter the Scrap Route PIN.',
+        error: 'Please enter the Scrap Root PIN.',
         code: 'SCRAP_ROUTE_PIN_EMPTY',
       });
       return;
@@ -1621,15 +1635,15 @@ export function createApiApp(): express.Express {
           actorRole: session.role,
           action: 'SCRAP_ROUTE_PIN_FAILED',
           ipAddress: ip,
-          reason: 'Invalid Scrap Route PIN provided',
+          reason: 'Invalid Scrap Root PIN provided',
         });
       } catch {
         // non-fatal
       }
       res.status(401).json({
         error: failState.locked
-          ? `Scrap Route PIN verification paused for ${formatCooldownText(failState.retryAfterSeconds)} due to multiple failed attempts.`
-          : `Invalid Scrap Route PIN. (${failState.remainingAttempts} attempt(s) remaining)`,
+          ? `Scrap Root PIN verification paused for ${formatCooldownText(failState.retryAfterSeconds)} due to multiple failed attempts.`
+          : `Invalid Scrap Root PIN. (${failState.remainingAttempts} attempt(s) remaining)`,
         code: failState.locked ? 'SCRAP_ROUTE_PIN_RATE_LIMITED' : 'SCRAP_ROUTE_PIN_INVALID',
         ...(failState.locked ? { retryAfterSeconds: failState.retryAfterSeconds } : {}),
       });
@@ -1638,7 +1652,7 @@ export function createApiApp(): express.Express {
 
     await clearAuthFailuresShared(store, rateKey, limit.hasSharedRecord);
 
-    // Keep Scrap Route authorization active for the full remaining lifetime of the authenticated session
+    // Keep Scrap Root authorization active for the full remaining lifetime of the authenticated session
     const sessionBoundExpiresAt =
       typeof session.expiresAt === 'number' && session.expiresAt > Date.now()
         ? session.expiresAt
@@ -1678,11 +1692,11 @@ export function createApiApp(): express.Express {
       authorized: true,
       expiresAt,
       scrapRouteToken: token,
-      message: 'Scrap Route PIN verified. Scrap Route certificate issuance is now unlocked for this session.',
+      message: 'Scrap Root PIN verified. Scrap Root certificate issuance is now unlocked for this session.',
     });
   });
 
-  // Lock Scrap Route issuance mode without signing out of the Maker session
+  // Lock Scrap Root issuance mode without signing out of the Maker session
   router.post('/auth/scrap-route/lock', requireAuth, async (req: AuthedRequest, res) => {
     const store = getStore();
     const session = req.session!;
@@ -1749,6 +1763,11 @@ export function createApiApp(): express.Express {
           verifyBuckets.delete(k);
         }
       }
+      while (verifyBuckets.size > 5000) {
+        const oldestKey = verifyBuckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        verifyBuckets.delete(oldestKey);
+      }
     }
 
     if (!certNumber) {
@@ -1811,7 +1830,7 @@ export function createApiApp(): express.Express {
       integrityMatch && cert.status === 'ACTIVE' && (tokenMatch === null || tokenMatch);
 
     const brand = resolveCertificateBrand(cert);
-    const brandDisplayName = brand === 'scrap_route' ? 'SCRAP ROUTE' : 'Parivahan Scrappers';
+    const brandDisplayName = brand === 'scrap_route' ? 'SCRAP ROOT' : 'Parivahan Scrappers';
 
     const result: PublicVerificationResult = {
       found: true,
@@ -1844,9 +1863,7 @@ export function createApiApp(): express.Express {
       lastModifiedAt: cert.updatedAt,
       versionHistoryCount: (cert.versionHistory ?? []).length,
       archivedAt: cert.deletedAt,
-      archiveReason: cert.deleteReason,
       cancelledAt: cert.cancelledAt,
-      cancelReason: cert.cancelReason,
       checkedAt,
       message: !integrityMatch
         ? 'Integrity Alert: Canonical SHA-256 hash mismatch.'
@@ -1868,7 +1885,11 @@ export function createApiApp(): express.Express {
   // MAKER & MAIN ADMIN CERTIFICATE ISSUANCE ROUTES
   // ==========================================================================
   const handleNextAvailableNumbers = async (req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
     const issueDate = sanitizeText(req.query.issueDate, 20);
+    const excludeCert = sanitizeText(req.query.excludeCert, 40);
+    const excludeReg = sanitizeText(req.query.excludeReg, 40);
     const parsedBrand = parseBrandParam(req.query.brand);
     if (!parsedBrand) {
       res.status(400).json({ error: 'Invalid certificate brand requested.' });
@@ -1876,14 +1897,21 @@ export function createApiApp(): express.Express {
     }
     if (parsedBrand === 'scrap_route' && !isScrapRouteAuthorized(req, req.session!)) {
       res.status(403).json({
-        error: 'Scrap Route PIN verification is required before generating Scrap Route numbers.',
+        error: 'Scrap Root PIN verification is required before generating Scrap Root numbers.',
         code: 'SCRAP_ROUTE_PIN_REQUIRED',
       });
       return;
     }
+    const ownerKey = req.session!.sid || req.session!.username;
     const ip = getClientIp(req);
     try {
-      const candidate = await generateAvailableCandidateNumbers(issueDate || undefined, parsedBrand);
+      const candidate = await numberReservationLedger.reserveFreshPair(getStore(), {
+        issueDate: issueDate || undefined,
+        brand: parsedBrand,
+        ownerKey,
+        excludeCert: excludeCert || undefined,
+        excludeReg: excludeReg || undefined,
+      });
       res.json(candidate);
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'next_number_generation_failed';
@@ -1908,7 +1936,7 @@ export function createApiApp(): express.Express {
         detail,
       });
       res.status(503).json({
-        error: 'Unable to load next available certificate numbers from the registry. Please retry.',
+        error: 'Unable to generate unique certificate numbers from the registry. Please retry.',
         code: 'NEXT_NUMBER_API_FAILURE',
       });
     }
@@ -2406,7 +2434,7 @@ export function createApiApp(): express.Express {
 
     if (requestedBrand === 'scrap_route' && !isScrapRouteAuthorized(req, req.session!)) {
       res.status(403).json({
-        error: 'Scrap Route PIN verification is required to issue Scrap Route certificates.',
+        error: 'Scrap Root PIN verification is required to issue Scrap Root certificates.',
         code: 'SCRAP_ROUTE_PIN_REQUIRED',
       });
       return;
@@ -2614,15 +2642,39 @@ export function createApiApp(): express.Express {
       };
     }
 
-    // Retry up to 8 times if a candidate number collides concurrently
+    // Enforce session ownership so one user/tab cannot steal another active reservation
+    const reservationOwnerKey = req.session!.sid || req.session!.username;
     let candidateCertNo = input.certificateNumber;
     let candidateRegNo = input.scrappingRegNumber;
-    const issueYearShort = resolveIssueYearShort(input.issueDate);
+    if (candidateCertNo || candidateRegNo) {
+      const ownership = numberReservationLedger.checkOwnershipForCommit(
+        candidateCertNo || '',
+        candidateRegNo || '',
+        reservationOwnerKey
+      );
+      if (!ownership.ok) {
+        res.status(409).json({
+          error:
+            'This certificate or registration number is currently reserved by another active session. Please click Refresh to generate a fresh unique number.',
+          code: 'NUMBER_RESERVATION_CONFLICT',
+        });
+        return;
+      }
+    }
 
+    // Retry up to 8 times with fresh CSPRNG unique pairs if a candidate collides concurrently
+    let excludePrevCert: string | undefined;
+    let excludePrevReg: string | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
       if (!candidateCertNo || !candidateRegNo || attempt > 0) {
         try {
-          const fresh = await store.allocateNextCertificateNumbers(issueYearShort, requestedBrand);
+          const fresh = await numberReservationLedger.reserveFreshPair(store, {
+            issueDate: input.issueDate,
+            brand: requestedBrand,
+            ownerKey: reservationOwnerKey,
+            excludeCert: excludePrevCert,
+            excludeReg: excludePrevReg,
+          });
           candidateCertNo = fresh.certificateNumber;
           candidateRegNo = fresh.scrappingRegNumber;
         } catch (err) {
@@ -2631,7 +2683,7 @@ export function createApiApp(): express.Express {
             route: req.originalUrl,
             ip,
             role: req.session?.role,
-            detail: err instanceof Error ? err.message : 'Sequential number allocation failed',
+            detail: err instanceof Error ? err.message : 'Unique CSPRNG number reservation failed',
           });
           try {
             await store.addAuditLog({
@@ -2693,7 +2745,7 @@ export function createApiApp(): express.Express {
         engineNumber: input.engineNumber,
         unhideChassisEngine: input.unhideChassisEngine === true,
         rtoAuthority: input.rtoAuthority ?? '',
-        facilityName: requestedBrand === 'scrap_route' ? 'Scrap Route' : settings.facilityName,
+        facilityName: requestedBrand === 'scrap_route' ? 'Scrap Root' : settings.facilityName,
         facilityRvsfCode: settings.facilityRvsfCode,
         facilityAddress: settings.facilityAddress,
         remarks: input.remarks ?? '',
@@ -2886,6 +2938,12 @@ export function createApiApp(): express.Express {
           }
         }
 
+        // Release temporary hold now that PostgreSQL permanently owns the numbers
+        numberReservationLedger.releaseAfterCommit(
+          committed.certificateNumber,
+          committed.scrappingRegNumber
+        );
+
         // Fire-and-forget optional Google Drive sync (never blocks issuance response)
         if (driveReady) {
           void syncCertificateToDriveInBackground(store, verifiedReadBack, 1);
@@ -2920,6 +2978,10 @@ export function createApiApp(): express.Express {
           return;
         }
         if ((err as NodeJS.ErrnoException)?.code === 'NUMBER_COLLISION') {
+          // Confirmed DB collision: release colliding hold and draw a brand-new CSPRNG pair
+          numberReservationLedger.releaseAfterCommit(candidateCertNo, candidateRegNo);
+          excludePrevCert = candidateCertNo;
+          excludePrevReg = candidateRegNo;
           logSystemDiagnostic({
             code: 'CERTIFICATE_RESERVATION_FAILURE',
             route: req.originalUrl,
@@ -2931,6 +2993,13 @@ export function createApiApp(): express.Express {
           candidateRegNo = undefined;
           continue;
         }
+        // Ambiguous failure or timeout: keep hold locked so pair is never reused prematurely
+        numberReservationLedger.markCommitUncertain(
+          candidateCertNo,
+          candidateRegNo,
+          reservationOwnerKey,
+          requestedBrand
+        );
         logSystemDiagnostic({
           code: 'CERTIFICATE_SAVE_FAILURE',
           route: req.originalUrl,
@@ -2997,10 +3066,11 @@ export function createApiApp(): express.Express {
   // ==========================================================================
   // MAIN CORE ADMIN PROTECTED ROUTES
   // ==========================================================================
-  router.get('/admin/stats', requireMainAdmin, async (_req, res) => {
-    const store = getStore();
-    const [certs, reserved, backups, auditLogs] = await Promise.all([
-      store.getAllCertificates(),
+  async function buildDashboardStats(
+    store: RegistryStore,
+    certs: CertificateRecord[]
+  ): Promise<DashboardStats> {
+    const [reserved, backups, auditLogs] = await Promise.all([
       store.getReservedCounts(),
       store.listBackups(),
       store.getAuditLogs(500),
@@ -3022,7 +3092,7 @@ export function createApiApp(): express.Express {
       (l) => l.action === 'CERTIFICATE_ISSUANCE_FAILED'
     ).length;
 
-    const stats: DashboardStats = {
+    return {
       totalCertificates: certs.length,
       parivahanCertificates,
       scrapRouteCertificates,
@@ -3041,7 +3111,12 @@ export function createApiApp(): express.Express {
       driveFailedCount: certs.filter((c) => c.driveSyncStatus === 'FAILED').length,
       storageMode: store.mode,
     };
+  }
 
+  router.get('/admin/stats', requireMainAdmin, async (_req, res) => {
+    const store = getStore();
+    const certs = await store.getAllCertificates();
+    const stats = await buildDashboardStats(store, certs);
     res.json(stats);
   });
 
@@ -3049,8 +3124,11 @@ export function createApiApp(): express.Express {
     const store = getStore();
     const search = sanitizeText(req.query.search, 120).toLowerCase();
     const status = sanitizeText(req.query.status, 30).toUpperCase();
-    const all = await store.getAllCertificates();
+    const includeStats = String(req.query.includeStats || '').toLowerCase() === 'true';
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : null;
+    const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
 
+    const all = await store.getAllCertificates();
     const filtered = all.filter((c) => {
       if (status && status !== 'ALL' && c.status !== status) return false;
       if (!search) return true;
@@ -3066,7 +3144,23 @@ export function createApiApp(): express.Express {
       );
     });
 
-    res.json({ certificates: filtered, total: filtered.length, registryTotal: all.length });
+    let pageItems = filtered;
+    let offset = 0;
+    let limit: number | null = null;
+    if (rawLimit !== null && Number.isFinite(rawLimit) && rawLimit > 0) {
+      limit = Math.min(Math.max(1, Math.floor(rawLimit)), 500);
+      offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+      pageItems = filtered.slice(offset, offset + limit);
+    }
+
+    const stats = includeStats ? await buildDashboardStats(store, all) : undefined;
+    res.json({
+      certificates: pageItems,
+      total: filtered.length,
+      registryTotal: all.length,
+      ...(limit !== null ? { limit, offset, hasMore: offset + pageItems.length < filtered.length } : {}),
+      ...(stats ? { stats } : {}),
+    });
   });
 
   // Protected Edit (preserves version history, recomputes SHA-256 & rotates QR token)
@@ -3848,8 +3942,9 @@ export function createApiApp(): express.Express {
     const store = getStore();
     const id = sanitizeText(req.params.id, 100);
     const data = await store.getBackupDownload(id);
+    const safeFilename = data.filename.replace(/[^A-Za-z0-9._-]/g, '_');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${data.filename}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
     res.setHeader('X-Backup-SHA256', data.sha256Checksum);
     res.send(data.payloadJson);
   });
@@ -3941,8 +4036,13 @@ export function createApiApp(): express.Express {
     res.json({ success: true, ...result, stagingResult: stagingCheck });
   });
 
-  // Scheduled Cron Backup Route (Protected via CRON_SECRET, verifies integrity & alerts owner on failure)
+  // Scheduled Cron Backup Route (Protected via CRON_SECRET, GET/POST only, 10-min idempotent)
   router.all('/cron/backup', async (req, res) => {
+    if (req.method !== 'POST' && req.method !== 'GET') {
+      res.setHeader('Allow', 'GET, POST');
+      res.status(405).json({ error: 'Method not allowed. Use POST (preferred) or GET.' });
+      return;
+    }
     const configuredSecret = process.env.CRON_SECRET?.trim();
     if (!configuredSecret) {
       res.status(503).json({ error: 'CRON_SECRET is not configured on this server.' });
@@ -3955,7 +4055,26 @@ export function createApiApp(): express.Express {
       return;
     }
     const store = getStore();
+    const force = String(req.query.force || '').toLowerCase() === 'true';
     try {
+      if (!force) {
+        const existingBackups = await store.listBackups();
+        const recentScheduled = existingBackups.find(
+          (b) =>
+            b.verified &&
+            b.trigger === 'SCHEDULED' &&
+            Date.now() - new Date(b.createdAt).getTime() < 10 * 60 * 1000
+        );
+        if (recentScheduled) {
+          res.json({
+            success: true,
+            deduplicated: true,
+            backup: recentScheduled,
+            integrityAudit: null,
+          });
+          return;
+        }
+      }
       const snapshot = await store.createBackup('cron-scheduler', 'SCHEDULED');
       await store.addAuditLog({
         id: generateRecordId('aud'),
@@ -4527,28 +4646,62 @@ export function createApiApp(): express.Express {
     res.json({ queued: true, certificateNumber: cert.certificateNumber });
   });
 
+  router.use((_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   app.use('/api', router);
 
   // Centralized API Error Handler
   app.use(async (err: unknown, req: Request, res: Response, _next: NextFunction) => {
-    const errObj = err as NodeJS.ErrnoException;
+    const errObj = err as NodeJS.ErrnoException & { status?: number; type?: string };
+    const requestId = (req as Request & { requestId?: string }).requestId || 'unknown';
     if (errObj?.code === 'SUPABASE_UNCONFIGURED') {
-      res.status(503).json({ error: errObj.message });
+      res.status(503).json({ error: errObj.message, requestId });
       return;
     }
-    const message = err instanceof Error ? err.message : 'Internal server error';
+    if (errObj?.code === 'SESSION_SECRET_INVALID_OR_MISSING') {
+      res.status(503).json({
+        error: 'Authentication service requires a valid 64-character hexadecimal ADMIN_SESSION_SECRET.',
+        code: 'SESSION_SECRET_INVALID_OR_MISSING',
+        requestId,
+      });
+      return;
+    }
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({ error: 'Request payload is too large (max 512 KB).', requestId });
+      return;
+    }
+    if (err instanceof SyntaxError && errObj?.status === 400) {
+      res.status(400).json({ error: 'Malformed JSON request body.', requestId });
+      return;
+    }
+    const message = sanitizeDiagnosticDetail(
+      err instanceof Error ? err.message : 'Internal server error'
+    ) || 'Internal server error';
+    const safeRoute = sanitizeDiagnosticDetail(req.originalUrl) || req.path;
+    console.error(
+      JSON.stringify({
+        event: 'SERVER_ERROR',
+        timestamp: new Date().toISOString(),
+        requestId,
+        method: req.method,
+        route: safeRoute,
+        message,
+      })
+    );
     try {
       await getStore().addSystemError({
         id: generateRecordId('err'),
         timestamp: new Date().toISOString(),
-        route: req.originalUrl,
+        route: safeRoute,
         method: req.method,
-        message,
+        message: `[${requestId}] ${message}`,
       });
     } catch {
       // avoid cascading failure during error reporting
     }
-    res.status(500).json({ error: 'An unexpected server error occurred. Please retry.' });
+    res.status(500).json({ error: 'An unexpected server error occurred. Please retry.', requestId });
   });
 
   return app;

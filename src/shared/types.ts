@@ -552,6 +552,7 @@ export interface AdminConfigHealth {
   sessionSigningSecret: {
     status: 'configured' | 'missing';
     activeFallback: 'none' | 'supabase_service_role_hmac' | 'ephemeral_dev_only';
+    strongHex64?: boolean;
   };
   cronBackupSecretConfigured?: boolean;
   databaseConnection: {
@@ -597,4 +598,6 @@ export interface CandidateNumbers {
   certificateNumber: string;
   scrappingRegNumber: string;
   issueYearShort: string;
+  reservedUntil?: string;
+  generationMode?: 'csprng_unique' | 'sequential';
 }
